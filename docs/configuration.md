@@ -275,8 +275,9 @@ Your own program that says whether the host is busy. Guide: [Your own checks](fa
 | --- | --- | --- | --- |
 | `name` | a name for status and events | **needed** |  |
 | `command` | the program; it must only look, never change anything | **needed** |  |
-| `kind` | in_use restarts the idle time, job only delays sleep | `in_use` | `in_use`, `job` |
+| `kind` | in_use restarts the idle time, job only delays sleep, unsafe keeps the host on for as long as the check says so or gives no answer | `in_use` | `in_use`, `job`, `unsafe` |
 | `timeout` | no answer by then is a fault | `20s` | 1s to 1m |
+| `guest` | a guest that the program asks; it runs only while this guest does | not set | number of a guest |
 
 ## `[backup]`
 

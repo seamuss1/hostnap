@@ -305,10 +305,18 @@ class WrongValues(Case):
         assert isinstance(power, config.WolPower)
         self.assertEqual(power.mac, '00:00:5e:00:53:01')
 
-    def test_a_custom_check_cannot_claim_to_be_unsafe_or_a_fault(self) -> None:
-        for kind in ('unsafe', 'fault'):
-            self.assert_refused(BASE + f'[[host.check]]\nname = "x"\ncommand = ["/bin/x"]\nkind = "{kind}"\n',
-                                'host.check[1].kind')
+    def test_a_custom_check_cannot_claim_to_be_a_fault(self) -> None:
+        check = BASE + '[[host.check]]\nname = "x"\ncommand = ["/bin/x"]\nkind = "%s"\n'
+        self.assert_refused(check % 'fault', 'host.check[1].kind')
+        self.assertIs(config.parse(check % 'unsafe').host.checks[0].kind, Kind.UNSAFE)
+
+    def test_a_check_can_only_ask_a_guest_that_is_described(self) -> None:
+        check = '[[host.check]]\nname = "x"\ncommand = ["/bin/x"]\nguest = %s\n'
+        self.assertIsNone(config.parse(BASE + '[[host.check]]\nname = "x"\ncommand = ["/bin/x"]\n')
+                          .host.checks[0].guest)
+        self.assert_refused(BASE + check % 4999, 'host.check[1].guest')
+        guest = '[[host.guest]]\nvmid = 4999\n'
+        self.assertEqual(config.parse(BASE + guest + check % 4999).host.checks[0].guest, 4999)
 
     def test_commands(self) -> None:
         for value in ('"/bin/x --all"', '[]', '["x"]', '["/bin/x", 1]', '["-x"]', '[""]'):

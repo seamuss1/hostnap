@@ -201,8 +201,9 @@ begun: it holds the host, and cancels nothing.
 | Proxmox tag `keep-awake` on a running guest | in_use |
 | backup attempt that is running or not known to have ended | job |
 | running Proxmox task on the host (backup, migration, clone...); console and shell tasks | job; in_use |
-| custom check says busy | as configured: in_use or job |
+| custom check says busy | as configured: in_use, job or unsafe |
 | the guests or the running tasks cannot be seen in this look; power state unknown; no proven wake; the way to wake it cannot be read; cluster would lose quorum; HA resources on the host; a guest frozen for more than 60 s | unsafe |
+| a custom check of the kind `unsafe` that fails or gives no answer | unsafe |
 | any read or probe that failed; guest lock without a task (a job for its first 60 s); configuration drift; a guest that restarts too often to be measured; the host is not in a quorate cluster itself | fault |
 
 The owner's custom checks do not run while guests are started again, and while they are stopped a check

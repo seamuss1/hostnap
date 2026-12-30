@@ -811,6 +811,44 @@ class OwnCheckTest(unittest.TestCase):
         self.assertEqual({key: one.kind for key, one in found.items()}, {'check:nas-busy': Kind.IN_USE})
         found = self.ask('{"busy": true}', 'kind = "job"')
         self.assertEqual(found['check:nas-busy'].kind, Kind.JOB)
+        found = self.ask('{"busy": true}', 'kind = "unsafe"')
+        self.assertEqual(found['check:nas-busy'].kind, Kind.UNSAFE)
+        self.assertEqual(found['check:nas-busy'].reason,
+                         'Your check "nas-busy" says that titan must not sleep now.')
+        self.assertEqual(self.ask('{"busy": false}', 'kind = "unsafe"'), {})
+
+    def test_a_guard_that_cannot_look_has_not_said_that_all_is_well(self) -> None:
+        """A check for use that fails is broken, and stops counting after an hour. One that guards
+        against a loss keeps the host on for as long as it gives no answer."""
+        answers = ('', '{"busy": 1}', Finished(1, '', 'hunter2'), Finished(None, '', ''), Unavailable('x'))
+        for answer in answers:
+            with self.subTest(str(answer)[:40]):
+                found = self.ask(answer, 'kind = "unsafe"')
+                self.assertEqual({key: one.kind for key, one in found.items()},
+                                 {'check-failed:nas-busy': Kind.UNSAFE})
+                self.assertIn('stays on until it answers', found['check-failed:nas-busy'].reason)
+                self.assertNotIn('hunter2', repr(found))
+        for kind in ('in_use', 'job'):
+            found = self.ask(Finished(1, '', ''), f'kind = "{kind}"')
+            self.assertEqual([one.kind for one in found.values()], [Kind.FAULT])
+
+    def test_a_check_that_asks_a_guest_runs_only_while_the_guest_does(self) -> None:
+        """A guest that is down has no agent and no SSH server: asking it could only fail."""
+        bench = Bench(MEDIA + check('desk', 'guest = 4001', 'kind = "unsafe"') + check('nas-busy'),
+                      programs={'desk': '{"busy": true}', 'nas-busy': '{"busy": false}'})
+        self.assertIn('check:desk', bench.look(view(media())))
+        for state in (media(status='stopped'), media(status='paused')):
+            bench.runner.limits.clear()
+            self.assertNotIn('check:desk', bench.look(view(state)))
+            self.assertEqual(list(bench.runner.limits), ['nas-busy'], 'the others are still asked')
+        bench.runner.limits.clear()
+        self.assertNotIn('check:desk', bench.look(view()), 'a guest that is gone is down')
+        self.assertEqual(list(bench.runner.limits), ['nas-busy'])
+
+    def test_a_check_for_a_guest_is_asked_while_the_guests_cannot_be_seen(self) -> None:
+        bench = Bench(MEDIA + check('desk', 'guest = 4001'), programs={'desk': '{"busy": true}'})
+        unseen = view(guests=None, errors=('The list of guests could not be read.',))
+        self.assertIn('check:desk', bench.look(unseen))
 
     def test_anything_else_is_a_fault_and_is_not_repeated(self) -> None:
         answers = [
@@ -864,6 +902,10 @@ class OwnCheckTest(unittest.TestCase):
     def test_a_check_that_asks_a_stopped_guest_does_not_stop_the_drain(self) -> None:
         self.assertEqual(self.ask(Finished(1, '', ''), phase=Phase.DRAINING), {})
         self.assertEqual(list(self.ask('{"busy": true}', phase=Phase.DRAINING)), ['check:nas-busy'])
+        self.assertEqual(self.ask(Finished(1, '', ''), 'kind = "unsafe"', phase=Phase.DRAINING), {},
+                         'a guard too: it answered before the drain began')
+        self.assertEqual(list(self.ask('{"busy": true}', 'kind = "unsafe"', phase=Phase.DRAINING)),
+                         ['check:nas-busy'])
 
     def test_checks_run_only_while_their_answer_decides_something(self) -> None:
         """While the guests are started again somebody waits, and a hung check would make it minutes."""

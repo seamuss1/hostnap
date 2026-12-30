@@ -375,7 +375,7 @@ class Probes:
 
     def _own_checks(self, look: Look) -> Iterator[Blocker]:
         """All at once, so that a hung one delays the tick once and hides no other."""
-        checks = self._host.checks
+        checks = [check for check in self._host.checks if _has_somebody_to_ask(check, look.view)]
         rounds = [partial(_collected, f'check:{check.name}', partial(self._ask, check)) for check in checks]
         if len(rounds) > 1:
             with ThreadPoolExecutor(len(rounds)) as pool:
@@ -385,7 +385,8 @@ class Probes:
         for answer in chain.from_iterable(answers):
             # A check may well ask a guest that has just been stopped. It answered
             # before the drain began, so its silence now says nothing about the host.
-            if answer.kind is not Kind.FAULT or look.phase is Phase.AWAKE:
+            silent = answer.kind is Kind.FAULT or answer.key.startswith('check-failed:')
+            if not silent or look.phase is Phase.AWAKE:
                 yield answer
 
     def _ask(self, check: CheckConfig) -> Iterator[Blocker]:
@@ -398,8 +399,9 @@ class Probes:
             busy = _busy(finished)
             if busy is not None:
                 if busy:
+                    says = 'must not sleep now' if check.kind is Kind.UNSAFE else 'is busy'
                     yield Blocker(check.kind, f'check:{check.name}',
-                                  f'Your check "{check.name}" says that {self._host.name} is busy.')
+                                  f'Your check "{check.name}" says that {self._host.name} {says}.')
                 return
             if finished.code is None:
                 problem = f'did not finish within {format_duration(check.timeout_s)}'
@@ -407,6 +409,13 @@ class Probes:
                 problem = f'ended with exit code {finished.code}'
             else:
                 problem = 'did not print {"busy": true} or {"busy": false}, and nothing else'
+        if check.kind is Kind.UNSAFE:
+            # Whoever guards against a loss and cannot look has not said that there is none.
+            yield Blocker(Kind.UNSAFE, f'check-failed:{check.name}',
+                          f'Your check "{check.name}" {problem}. It guards against a loss, so '
+                          f'{self._host.name} stays on until it answers. Try its command by hand, as the '
+                          'user that hostnapd runs as.')
+            return
         yield Blocker(Kind.FAULT, f'check-failed:{check.name}',
                       f'Your check "{check.name}" {problem}. Try its command by hand, as the user that '
                       'hostnapd runs as.')
@@ -551,6 +560,14 @@ def _collected(what: str, check: Callable[[], Iterable[Blocker]]) -> list[Blocke
                              f'The check "{what}" failed because of a mistake in hostnap '
                              f'({type(error).__name__}). Please report it.'))
     return found
+
+
+def _has_somebody_to_ask(check: CheckConfig, view: HostView) -> bool:
+    """A check that asks a guest has nobody to ask while that guest is down. If the guests cannot be
+    seen, it is asked: its failure is then one finding more, and its answer may be the only news."""
+    if check.guest is None or view.guests is None:
+        return True
+    return any(guest.vmid == check.guest and guest.running for guest in view.guests)
 
 
 def _busy(finished: Finished) -> bool | None:

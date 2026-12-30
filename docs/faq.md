@@ -91,6 +91,26 @@ kind = "job"
   until it is over.
 - If it fails or takes longer than 20 seconds, that counts as broken: it keeps the host on for an hour
   at most.
+- With `guest = 4001` the program runs only while that guest does. A guest that is down has nobody to
+  answer, and the question would count as broken every time.
+
+### A program that guards against a loss
+
+Some states must not be slept through: a desktop with a document that nobody has saved, a disk array
+that is rebuilding. Give such a check `kind = "unsafe"`:
+
+```toml
+[[host.check]]
+name = "unsaved-work"
+command = ["/usr/local/lib/hostnap/desktop-has-unsaved-work"]
+kind = "unsafe"
+guest = 4002
+```
+
+While it prints `{"busy": true}`, the host stays on, for as long as it takes. If it fails or gives no
+answer, the host stays on too, because nobody has said that nothing would be lost. After four hours you
+get an alert (`awake_alert`). So write such a check only for a loss that you can name, and make it
+answer reliably.
 
 ## Can I wake the host from my phone?
 

@@ -253,8 +253,8 @@ def _role(value: Any) -> Role:
 
 
 def _check_kind(value: Any) -> Kind:
-    # A custom check reports use or work. 'unsafe' and 'fault' are hostnap's own findings.
-    return Kind(_choice(Kind.IN_USE, Kind.JOB)(value))
+    # A custom check reports use, work or a danger. 'fault' is hostnap's own finding.
+    return Kind(_choice(Kind.IN_USE, Kind.JOB, Kind.UNSAFE)(value))
 
 
 def _list_of(read_one: _Reader, *, repeats: bool = False) -> _Reader:
@@ -760,10 +760,13 @@ class CheckConfig:
     """[[host.check]]: your own program that says whether the host is busy."""
     name: str = _setting(_name, 'a name for status and events')
     command: tuple[str, ...] = _setting(_command, 'the program; it must only look, never change anything')
-    kind: Kind = _setting(_check_kind, 'in_use restarts the idle time, job only delays sleep',
+    kind: Kind = _setting(_check_kind, 'in_use restarts the idle time, job only delays sleep, unsafe keeps '
+                          'the host on for as long as the check says so or gives no answer',
                           default=Kind.IN_USE)
     timeout_s: float = _setting(_duration(1, MINUTE), 'no answer by then is a fault', unit='duration',
                                 default=20.0)
+    guest: int | None = _setting(_vmid, 'a guest that the program asks; it runs only while this guest does',
+                                 default=None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1215,6 +1218,8 @@ def _checks(config: Config) -> Iterator[_Check]:
     for attribute in ('name', 'pci', 'mapping'):
         yield _check_repeats('host.gpu', host.gpus, attribute)
     yield _check_repeats('host.check', host.checks, 'name')
+    for path, check in _numbered('host.check', host.checks):
+        yield _check_guests(f'{path}.guest', _present(check.guest), host)
     yield _check_repeats('host.wake.schedule', host.wake.schedules, 'name')
     for path, wake in _numbered('host.wake.schedule', host.wake.schedules):
         yield _check_schedule(path, wake)

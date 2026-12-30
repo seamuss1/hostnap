@@ -190,6 +190,9 @@ every remote desktop or SSH connection, every open WebSocket of the service, and
 that takes longer than a minute and a half. A tab with a WebSocket that somebody forgot therefore keeps
 the host on. `hostnap why` names the front and the address of the client.
 
+While a client of a front still waits for a guest, or a connection of one is open through it, the
+guest counts as used too: hostnap does not ask it to shut down because it fell idle.
+
 ## Good to know
 
 - The front does not take over the address of the service. Clients have to use the address of the

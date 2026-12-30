@@ -743,6 +743,9 @@ class GuestConfig:
     traffic_limit: int = _setting(_amount(1, 1024 * MIB, per_second=True), 'traffic above this counts as use',
                                   unit='bytes/s', inherit='host.sleep.traffic_limit')
     reclaimable: bool = _setting(_yes_no, 'a GPU claim may shut it down, never by force', default=False)
+    idle_stop_s: float | None = _setting(
+        _duration(MINUTE, DAY), 'after this long without traffic above its limit, a console, or a wish, '
+        'hostnap asks this guest to shut down; only valid with role = "on_demand"', default=None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1212,6 +1215,8 @@ def _checks(config: Config) -> Iterator[_Check]:
     yield from _power_checks(host.power)
     yield _check_broadcast(host)
     yield _check_repeats('host.guest', host.guests, 'vmid')
+    for path, guest in _numbered('host.guest', host.guests):
+        yield _check_idle_stop(path, guest)
     for path, card in _numbered('host.gpu', host.gpus):
         yield _check_gpu(path, card)
         yield _check_guests(f'{path}.guests', card.guests, host)
@@ -1329,6 +1334,16 @@ def _check_guests(path: str, vmids: Iterable[int], host: HostConfig) -> _Check:
     for vmid in vmids:
         if vmid not in known:
             yield Problem(path, f'names guest {vmid}, which has no [[host.guest]] entry')
+
+
+def _check_idle_stop(path: str, guest: GuestConfig) -> _Check:
+    """The policy asks a guest to shut down when nobody uses it. Only an on-demand guest has no use
+    of its own; the others are meant to run."""
+    if guest.idle_stop_s is None or guest.idle_stop_s is _UNREAD:
+        return
+    if guest.role is not Role.ON_DEMAND:
+        yield Problem(f'{path}.idle_stop', f'is set for a guest whose role is "{guest.role}"',
+                      'Leave idle_stop out for this guest, or give it role = "on_demand".')
 
 
 def _check_schedule(path: str, timed: WakeSchedule | WindowConfig) -> _Check:

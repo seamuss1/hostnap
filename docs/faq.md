@@ -45,6 +45,20 @@ Guests under high availability cannot be on the host. HA would see a sleeping ho
 They stay off. hostnap starts after a wake what ran before the sleep and has not started by itself, and
 nothing else.
 
+## Can hostnap shut a guest down that nobody uses?
+
+Yes. Give an on-demand guest an `idle_stop` time, and hostnap asks it to shut down after that long
+without use. Traffic above the guest's limit counts as use, and so does a console, a claim, a wish, or
+use through a wake front. The request is the guest's own shutdown, and hostnap never forces a guest
+off. If the guest does not go, hostnap tells you and tries again with growing pauses for about a day,
+then leaves it to you. The setting is `idle_stop` in `[[host.guest]]`, and it is only valid with
+`role = "on_demand"`.
+
+`hostnap events` shows `guest-idle-stop` each time hostnap asks. In observe mode it asks nothing and
+writes `would-idle-stop` once for each idle run, so you can see whether the time fits before you arm
+hostnap. `hostnap status` shows for each such guest how long it has not been used, or why it keeps
+running.
+
 ## Can hostnap ask a program of mine whether the host is busy?
 
 Yes. Write a program that prints `{"busy": true}` or `{"busy": false}` and ends with 0.

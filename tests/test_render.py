@@ -17,6 +17,7 @@ from hostnap.client import (
     DrillStatus,
     FrontLine,
     GuestStatus,
+    IdleGuest,
     IdleStatus,
     LastGood,
     PowerStatus,
@@ -43,7 +44,8 @@ def state(**changes: Any) -> Status:
         headline='', mode=Mode.ARMED, phase=Phase.AWAKE, step='titan is on.', cause='cli:ada',
         since=NOW - 3600, deadline=None, busy=False, ready=True,
         power=PowerStatus(Power.ON, 'titan is on.', 'api', 212.4, ('ipmi',), ()),
-        idle=IdleStatus(None, 1800, None), reasons=(), next_wake=None, guests=(), demands=(), leases=(),
+        idle=IdleStatus(None, 1800, None), reasons=(), next_wake=None, guests=(), idle_guests=(),
+        demands=(), leases=(),
         claims=(), backup=BackupStatus((), None, ()), fronts=(), alerts=(), virtual_sleep=None,
         last_failure='', last_asleep=None, last_awake=None, sleeps_today=2, sleep_request=None, drill=None,
         problem='')
@@ -260,6 +262,19 @@ class Screens(unittest.TestCase):
         for power, words in ((Power.ON, 'on'), (Power.OFF, 'off'), (Power.UNKNOWN, 'not known')):
             one = state(power=PowerStatus(power, '', '', None, (), ()))
             self.assertRegex(render.status(one, PLAIN), rf'(?m)^Power +{words}$')
+
+    def test_each_idle_guest_gets_a_line(self) -> None:
+        quiet = IdleGuest(4002, 'desktop', 900.0, 720.0, 900.0, 'idle', '')
+        asked = IdleGuest(4002, 'desktop', 900.0, 720.0, 900.0, 'asked', '')
+        busy = IdleGuest(4002, 'desktop', 900.0, 720.0, 900.0, 'busy', 'a backup job may be at work in it.')
+        text = render.status(state(idle_guests=(quiet,)), PLAIN)
+        self.assertIn('desktop (4002) has not been used for 12 minutes; hostnap asks it to shut down '
+                      'after 15 minutes.', text)
+        self.assertIn('desktop (4002) was asked to shut down.',
+                      render.status(state(idle_guests=(asked,)), PLAIN))
+        self.assertIn('desktop (4002) keeps running: a backup job may be at work in it.',
+                      render.status(state(idle_guests=(busy,)), PLAIN))
+        self.assertNotIn('was asked to shut down', render.status(state(), PLAIN))
 
     def test_who_only_waits_for_a_card_does_not_have_it(self) -> None:
         claim = Claim('c-1', ('card0',), 'cleo', 'render', 0, NOW, NOW + 3600)

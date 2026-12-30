@@ -258,9 +258,11 @@ timeout = "12s"
             opened[0]._db.execute('SELECT 1')
 
     def test_a_front_acts_after_the_claims(self) -> None:
-        """Otherwise it could start a guest on a card that a claim takes in the same tick."""
+        """Otherwise it could start a guest on a card that a claim takes in the same tick. Idle stops
+        come after the fronts: a guest that a front started in this tick is not looked at again in
+        this one."""
         self.assertEqual([part.name for part in self.assemble(config()).engine._parts],
-                         ['probes', 'claims', 'backup', 'fronts'])
+                         ['probes', 'claims', 'backup', 'fronts', 'idle-stops'])
 
     def test_a_front_that_needs_the_host_wakes_the_engine_at_once(self) -> None:
         """Else the wake would wait for the next regular tick, which may be a minute away."""
@@ -374,7 +376,7 @@ class TickLimit(unittest.TestCase):
                               '[[host.check]]\nname = "b"\ncommand = ["/bin/b"]\ntimeout = "20s"')
         answer, bmc = slowest.host.proxmox.timeout_s, slowest.host.power.timeout_s
         self.assertEqual(tick_limit_s(slowest),
-                         LOOK_S + 50 + 4 * (WRITE_S + 3 * answer) + bmc + LOCK_WAIT_S)
+                         LOOK_S + 50 + 5 * (WRITE_S + 3 * answer) + bmc + LOCK_WAIT_S)
 
     def test_everything_a_tick_may_wait_for_counts(self) -> None:
         plain = config()

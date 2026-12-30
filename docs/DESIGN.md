@@ -103,6 +103,7 @@ fails does not count as a look.
 | `holds.py` | demands, leases, the operator's pause |
 | `claims.py`, `claim_run.py` | GPU claims, and the command that holds one while a program runs |
 | `backup.py` | the backup window; `remote.py` runs commands over SSH as transient units |
+| `idle_stop.py` | on-demand guests that have fallen idle are asked to shut down |
 | `engine.py` | the state machine, idle clock, drill, observe mode |
 | `alerts.py` | which events tell a person, and the notification command or webhook |
 | `fronts/` | TCP, HTTP and Wake-on-LAN listeners |

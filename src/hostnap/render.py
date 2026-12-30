@@ -20,6 +20,7 @@ from .client import (
     BackupStatus,
     BackupWindow,
     EventLine,
+    IdleGuest,
     IdleStatus,
     ReasonLine,
     Status,
@@ -350,9 +351,25 @@ def status(state: Status, look: Look) -> str:
         for alert in state.alerts:
             sheet.put(f'{sentence(alert.text)} (since {when(alert.since, now, zone)})', lead='!',
                       lead_style='red', indent=2, hang=3)
+    if state.idle_guests:
+        sheet.gap()
+        for guest in state.idle_guests:
+            sheet.put(_idle_line(guest))
     sheet.gap()
     sheet.facts(_facts(state, zone, on))
     return str(sheet)
+
+
+def _idle_line(one: IdleGuest) -> str:
+    """One guest of the idle-stop policy, as a line of the status screen."""
+    who = f'{one.name} ({one.vmid})' if one.name else f'Guest {one.vmid}'
+    if one.state == 'asked':
+        return f'{who} was asked to shut down.'
+    if one.why:
+        return f'{who} keeps running: {one.why}'
+    assert one.idle_s is not None, 'a quiet guest has been measured'
+    return (f'{who} has not been used for {span(one.idle_s)}; '
+            f'hostnap asks it to shut down after {span(one.window_s)}.')
 
 
 def _facts(state: Status, zone: tzinfo | None, on: bool) -> list[tuple[str, str]]:

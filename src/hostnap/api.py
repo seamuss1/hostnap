@@ -59,6 +59,7 @@ from .client import (
     EventPage,
     FrontLine,
     GuestStatus,
+    IdleGuest,
     IdleStatus,
     LastGood,
     PowerSource,
@@ -81,6 +82,7 @@ from .fronts.message import CONTINUE, END, BadRequest, parse_request
 from .fronts.message import Request as Head
 from .fronts.relay import end_softly, left_within, tune
 from .holds import WakeLimits
+from .idle_stop import GuestIdle
 from .model import BadConfig, HostnapError, Phase, Power, Refused
 from .ports import Clock
 from .probes import GuestTraffic
@@ -129,6 +131,11 @@ class FrontsLike(Protocol):
     def status(self) -> tuple[FrontStatus, ...]: ...
 
 
+class IdleStopsLike(Protocol):
+    @property
+    def idle(self) -> tuple[GuestIdle, ...]: ...
+
+
 class EpisodeLike(Protocol):
     @property
     def key(self) -> str: ...
@@ -168,6 +175,8 @@ class AppLike(Protocol):
     def backup(self) -> BackupLike: ...
     @property
     def fronts(self) -> FrontsLike: ...
+    @property
+    def idle_stops(self) -> IdleStopsLike: ...
     @property
     def alerts(self) -> AlertsLike: ...
     @property
@@ -429,6 +438,7 @@ def build_status(app: AppLike, version: str, problem: str = '') -> Status:
                                  one.detail) for one in seen.reasons),
         next_wake=None if seen.next_wake is None else WakeTime(seen.next_wake.at, seen.next_wake.source),
         guests=tuple(GuestStatus(one.vmid, one.name, one.role, one.status) for one in seen.guests),
+        idle_guests=tuple(_idle(one) for one in app.idle_stops.idle),
         demands=demands, leases=leases, claims=live, backup=backup,
         fronts=tuple(_front(one) for one in app.fronts.status()), alerts=alerts,
         virtual_sleep=virtual_sleep, last_failure=seen.last_failure, last_asleep=seen.last_asleep,
@@ -457,6 +467,10 @@ def _sleep_request(one: SleepRequest) -> SleepStatus:
 def _drill(app: AppLike, one: Drill) -> DrillStatus:
     return DrillStatus(one.state, one.at, one.who, one.round, one.rounds, one.note, one.off_s, one.ready_s,
                        one.proves(app.panel.fingerprint))
+
+
+def _idle(one: GuestIdle) -> IdleGuest:
+    return IdleGuest(one.vmid, one.name, one.rate, one.idle_s, one.window_s, one.state, one.why)
 
 
 def _front(one: FrontStatus) -> FrontLine:

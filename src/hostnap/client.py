@@ -110,6 +110,19 @@ class IdleStatus:
 
 
 @dataclass(frozen=True)
+class IdleGuest:
+    """What the idle-stop policy measures of one running on-demand guest that it may ask to shut
+    down."""
+    vmid: int
+    name: str
+    rate: float | None              # bytes per second, both directions together; None until measured
+    idle_s: float | None            # for how long it has not been used; None while unknown
+    window_s: float                 # how long that must be before hostnap asks it to shut down
+    state: str                      # 'busy', 'idle' or 'asked'
+    why: str                        # why it keeps running, as the end of a sentence; empty when quiet
+
+
+@dataclass(frozen=True)
 class WakeTime:
     at: float
     source: str                     # 'schedule:<name>' or 'backup:<name>'
@@ -222,7 +235,7 @@ class BackupStatus:
     last_good: tuple[LastGood, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Status:
     """``GET /v1/status``."""
     api: int                        # ``API_VERSION`` of the daemon
@@ -246,6 +259,7 @@ class Status:
     reasons: tuple[ReasonLine, ...]     # the strongest first
     next_wake: WakeTime | None
     guests: tuple[GuestStatus, ...]
+    idle_guests: tuple[IdleGuest, ...] = ()     # guests with an idle_stop that run; older daemons send none
     demands: tuple[Demand, ...]
     leases: tuple[Lease, ...]           # and the pause, whose ``kind`` is 'pause'
     claims: tuple[ClaimStatus, ...]

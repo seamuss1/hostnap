@@ -470,7 +470,7 @@ class Claims:
         self._host = host
         self._visited = visited
         self._limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)
-        self._guests_of_jobs = _guests_of_jobs(backup)
+        self._guests_of_jobs = guests_of_jobs(backup)
         self._asked: dict[tuple[str, str], _Asked] = {}     # (claim, 'start:4001')
         self._pauses: dict[tuple[str, str], _Pause] = {}    # the same keys
         self._since: dict[tuple[str, str], float] = {}      # (claim, what is so), monotonic
@@ -675,8 +675,8 @@ class Claims:
             tx.execute("UPDATE claims SET state = 'granted', note = '', expires = ? WHERE id = ?",
                        tx.now + row['ttl'], claim.id)
             holds.withdraw(tx, job.work.demand)
-            began = _began(tick.look, own) if own is not None and job.work.started else None
-            _save_work(tx, claim.id, replace(job.work, demand='', began=began))
+            when = began(tick.look, own) if own is not None and job.work.started else None
+            _save_work(tx, claim.id, replace(job.work, demand='', began=when))
             tx.event('claim-granted', f'{claim.owner} has {_and(claim.gpus)}: {claim.reason}',
                      {'expires': tx.now + row['ttl']})
         return _Progress.ACTED
@@ -727,7 +727,7 @@ class Claims:
             return self._goodbye_said(job)
         if guest.status != 'running':
             return _Progress.IDLE
-        if job.work.began is not None and not _is_same_start(job.work.began, _began(tick.look, guest)):
+        if job.work.began is not None and not is_same_start(job.work.began, began(tick.look, guest)):
             return self._goodbye_said(job)      # somebody has started it anew
         if self._is_stopping(job, guest, tick):
             if not self._took_too_long(job, guest, tick):
@@ -759,7 +759,7 @@ class Claims:
             self._undone(tx, job, replace(job.work, started=False, began=None))
             if vmid is not None and vmid in job.work.reported and not given_up:
                 tx.event('fault-cleared', f'This is over: {self._called(vmid)} did not shut down after its '
-                         'claim.', {'key': _stop_key(vmid)})
+                         'claim.', {'key': stop_key(vmid)})
         return _Progress.ACTED
 
     def _bring_back(self, job: _Job, vmid: int, tick: _Tick) -> _Progress:
@@ -826,7 +826,7 @@ class Claims:
                 _save_work(tx, job.claim.id, replace(job.work, reported=(*job.work.reported, vmid)))
                 detail: dict[str, Any] = {'guest': vmid, 'final': given_up}
                 if cause == 'guest-stop-failed':    # or it would hide that the same guest does not start
-                    detail['key'] = _stop_key(vmid)
+                    detail['key'] = stop_key(vmid)
                 tx.event(cause, f'{problem} {what_next}', detail)
         return given_up
 
@@ -982,15 +982,7 @@ class Claims:
         self._since = {key: value for key, value in self._since.items() if key[0] in claims}
 
     def _in_backup(self, tx: Tx) -> frozenset[int] | None:
-        """Guests in which a backup attempt runs or may run. One of a job that is no longer configured
-        could be anywhere."""
-        found: set[int] = set()
-        for row in tx.query('SELECT job FROM attempts WHERE intent_at IS NOT NULL AND ended_at IS NULL'):
-            guests = self._guests_of_jobs.get(row['job'])
-            if guests is None:
-                return None
-            found |= guests
-        return frozenset(found)
+        return guests_in_backup(tx, self._guests_of_jobs)
 
 
 def _jobs(tx: Tx) -> tuple[list[_Job], list[_Job]]:
@@ -1003,7 +995,19 @@ def _jobs(tx: Tx) -> tuple[list[_Job], list[_Job]]:
     return preparing, ended
 
 
-def _guests_of_jobs(backup: BackupConfig) -> dict[str, frozenset[int]]:
+def guests_in_backup(tx: Tx, guests_of_jobs: dict[str, frozenset[int]]) -> frozenset[int] | None:
+    """Guests in which a backup attempt runs or may run. One of a job that is no longer configured
+    could be anywhere."""
+    found: set[int] = set()
+    for row in tx.query('SELECT job FROM attempts WHERE intent_at IS NOT NULL AND ended_at IS NULL'):
+        guests = guests_of_jobs.get(row['job'])
+        if guests is None:
+            return None
+        found |= guests
+    return frozenset(found)
+
+
+def guests_of_jobs(backup: BackupConfig) -> dict[str, frozenset[int]]:
     found: dict[str, frozenset[int]] = {}
     for window in backup.windows:
         for job in window.jobs:
@@ -1016,7 +1020,7 @@ def _guests_of_jobs(backup: BackupConfig) -> dict[str, frozenset[int]]:
     return found
 
 
-def _stop_key(vmid: int) -> str:
+def stop_key(vmid: int) -> str:
     """Names the trouble with a guest that does not shut down, for the alerts."""
     return f'guest-stop:{vmid}'
 
@@ -1030,15 +1034,15 @@ def _unreadable(look: Look) -> str:
     return ''
 
 
-def _began(look: Look, guest: GuestState) -> tuple[float, float]:
+def began(look: Look, guest: GuestState) -> tuple[float, float]:
     """How long the host had been up when this guest began to run. Unlike a time, this stays the same
     when a clock is corrected. Reading all guests may take long, and nobody knows when in that time this
     one gave its uptime, so the answer is the earliest and the latest that is possible."""
-    began = (look.view.booted_at or look.view.at) + (guest.uptime_s or 0)
-    return look.view.at - began, look.now - began
+    when = (look.view.booted_at or look.view.at) + (guest.uptime_s or 0)
+    return look.view.at - when, look.now - when
 
 
-def _is_same_start(one: tuple[float, float], other: tuple[float, float]) -> bool:
+def is_same_start(one: tuple[float, float], other: tuple[float, float]) -> bool:
     return one[0] - SAME_START_S <= other[1] and other[0] - SAME_START_S <= one[1]
 
 

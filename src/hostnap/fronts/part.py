@@ -99,6 +99,14 @@ class Fronts:
         return any(listener.relay.guest == vmid and listener.visits()
                    for listener in self.listeners if isinstance(listener, RelayListener))
 
+    def used_since(self, vmid: int, moment: float) -> bool:
+        """Was a front that names this guest used after this moment of the monotonic clock, or is a
+        connection open to it? A guest that a person reads through a front is in use, even when the
+        pages are small and the connection has gone again. May be called from any thread."""
+        return self.is_visited(vmid) or any(
+            listener.relay.guest == vmid and listener.used_since(moment)
+            for listener in self.listeners if isinstance(listener, RelayListener))
+
     # -- the engine's part --
 
     def blockers(self, look: Look) -> list[Blocker]:

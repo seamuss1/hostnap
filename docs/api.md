@@ -192,6 +192,7 @@ Right: `read`. The whole state. `headline` is a sentence that you can show as it
     {"vmid": 4002, "name": "desktop", "role": "on_demand", "status": "stopped"},
     {"vmid": 4101, "name": "nas", "role": "service", "status": "running"}
   ],
+  "idle_guests": [],
   "demands": [],
   "leases": [],
   "claims": [],

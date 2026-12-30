@@ -60,7 +60,7 @@ CLOCK_CALLS = frozenset({('datetime', 'now'), ('datetime', 'today'), ('datetime'
 # Only the engine's thread changes the host (DESIGN section 2): the engine itself and its parts.
 CHANGES_THE_HOST = {
     'shutdown_host': {'engine.py'},
-    'shutdown_guest': {'engine.py', 'claims.py'},
+    'shutdown_guest': {'engine.py', 'claims.py', 'idle_stop.py'},
     'start_guest': {'engine.py', 'claims.py', 'fronts/part.py'},
     'soft_off': {'engine.py', 'power/panel.py'},
     'turn_on': {'engine.py', 'power/panel.py'},

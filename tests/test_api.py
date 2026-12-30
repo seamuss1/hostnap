@@ -27,6 +27,7 @@ from hostnap.alerts import Alerts
 from hostnap.api import ApiLimits, ApiServer, NetworkDoor, Place, Route, Shares, build_status, hide_ids
 from hostnap.backup import BackupWindow
 from hostnap.claims import ClaimRequest
+from hostnap.client import IdleGuest
 from hostnap.config import ApiConfig, ApiToken, Config, HostPort, parse
 from hostnap.doctor import Finding, Level
 from hostnap.engine import Drill, GuestLine, NextWake, Reason, Report, SleepRequest, Snapshot, report
@@ -188,6 +189,10 @@ class Fronts:
         )
 
 
+class IdleStops:
+    idle = (IdleGuest(4002, 'desktop', 900.0, 720.0, 900.0, 'idle', ''),)
+
+
 class Panel:
     fingerprint = 'secret-looking-fingerprint'
 
@@ -222,6 +227,7 @@ class Lab:
         self.probes = Probes()
         self.backup = BackupWindow(config.backup, self.store, self.clock, None, None)  # type: ignore[arg-type]
         self.fronts = Fronts()
+        self.idle_stops = IdleStops()
         self.notifier = Notifier()
         self.alerts = Alerts(self.store, self.notifier, 'titan')
         self.ports: Any = None  # only the check for the own machine would use them, and it is replaced
@@ -1307,6 +1313,7 @@ class LookingTest(ServerCase):
                 'reasons',
                 'next_wake',
                 'guests',
+                'idle_guests',
                 'demands',
                 'leases',
                 'claims',
@@ -1341,6 +1348,7 @@ class LookingTest(ServerCase):
         rows = {
             'reasons': {'kind', 'key', 'text', 'since', 'until', 'counts', 'settling', 'detail'},
             'guests': {'vmid', 'name', 'role', 'status'},
+            'idle_guests': {'vmid', 'name', 'rate', 'idle_s', 'window_s', 'state', 'why'},
             'demands': {'id', 'source', 'reason', 'created', 'expires'},
             'claims': {'claim', 'note', 'left_s', 'granted_at'},
             'fronts': {
@@ -1359,6 +1367,7 @@ class LookingTest(ServerCase):
         }
         for name, keys in rows.items():
             self.assertEqual(set(status[name][0]), keys, name)
+        self.assertEqual(status['idle_guests'][0]['vmid'], 4002)
         self.assertEqual(
             set(status['claims'][0]['claim']),
             {'id', 'gpus', 'owner', 'reason', 'priority', 'created', 'expires', 'guest', 'state'},

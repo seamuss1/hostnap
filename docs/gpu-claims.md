@@ -112,7 +112,7 @@ card0 has been given back.
 | Option | Meaning |
 | --- | --- |
 | `--gpu NAME` | A card. Repeat the option to get several cards at the same moment. |
-| `--guest VMID` | Start this guest once the card is free. An `on_demand` guest that a claim has started is asked to shut down after the claim, when it was quiet for five minutes. |
+| `--guest VMID` | Start this guest once the card is free. An `on_demand` guest that a claim has started is asked to shut down after the claim, when it was quiet for five minutes. While the claim is live, an `idle_stop` setting of the guest leaves it to the claim. |
 | `--give-up-after TIME` | How long to wait for the card. 1 hour if left out. |
 | `--priority N` | Up to 100. Higher ones are served first. Nobody who has a card is ever sent away. |
 | `--no-wake` | Only if the host is on anyway. |

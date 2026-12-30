@@ -60,6 +60,19 @@ class Guests(FrontCase):
         self.assertTrue(self.fronts.is_visited(DESKTOP))
         self.assertFalse(self.fronts.is_visited(RENDER))
 
+    def test_use_through_a_front_is_remembered_after_the_connection_is_gone(self) -> None:
+        self.assertFalse(self.fronts.used_since(DESKTOP, 0.0))
+        moment = self.clock.monotonic()
+        sock = self.connect()
+        until(lambda: self.fronts.status()[0].waiting)      # the request is on its way
+        self.assertTrue(self.fronts.used_since(DESKTOP, moment))
+        self.assertTrue(self.fronts.is_visited(DESKTOP))
+        sock.close()
+        self.assert_nobody_left()
+        self.assertFalse(self.fronts.is_visited(DESKTOP))
+        self.assertTrue(self.fronts.used_since(DESKTOP, moment))    # the use stays, the page was small
+        self.assertFalse(self.fronts.used_since(DESKTOP, self.clock.monotonic()))
+
     def test_nothing_is_started_unasked(self) -> None:
         self.wake()
         self.assertIs(self.seen(guest(DESKTOP)), State.ASLEEP)

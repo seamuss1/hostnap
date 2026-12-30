@@ -15,5 +15,8 @@ The first version.
 - Wake fronts for TCP, HTTP and Wake-on-LAN, which wake the host when somebody uses a service.
 - Backup windows with proof that each backup has worked.
 - Claims for graphics cards that end by themselves.
+- Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that
+  sleeping now would lose something. A check can belong to one guest.
+- On-demand guests that have fallen idle are asked to shut down, after a while you set for each.
 - A simulator, to try all of it without a Proxmox host: `hostnap simulate`.
 - Packages for Debian 12 and 13, Ubuntu 24.04 and Raspberry Pi OS.

@@ -188,6 +188,11 @@ class Accepted(Case):
         self.assertEqual([guest.traffic_limit for guest in found.host.guests], [5000, 1000])
         self.assertEqual([guest.stop_timeout_s for guest in found.host.guests], [240, 240])
 
+    def test_the_idle_window_comes_with_the_on_demand_role(self) -> None:
+        found = config.parse(BASE + GUEST + 'role = "on_demand"\nidle_stop = "15m"\n')
+        self.assertEqual(found.host.guest(4001).idle_stop_s, 900)
+        self.assertIsNone(config.parse(BASE + GUEST).host.guest(4001).idle_stop_s)
+
     def test_schedules_are_ready_to_use(self) -> None:
         text = ZONE + BASE + ('[[host.wake.schedule]]\nname = "office"\nat = 08:00:00\nuntil = "18:00"\n'
                               'days = ["mon"]\n[[host.wake.schedule]]\nname = "far"\nat = "09:00"\n'
@@ -317,6 +322,14 @@ class WrongValues(Case):
         self.assert_refused(BASE + check % 4999, 'host.check[1].guest')
         guest = '[[host.guest]]\nvmid = 4999\n'
         self.assertEqual(config.parse(BASE + guest + check % 4999).host.checks[0].guest, 4999)
+
+    def test_idle_stop_belongs_to_an_on_demand_guest(self) -> None:
+        self.assert_refused(BASE + GUEST + 'idle_stop = "15m"\n', 'host.guest[1].idle_stop')
+        self.assert_refused(BASE + GUEST + 'role = "ignore"\nidle_stop = "15m"\n', 'host.guest[1].idle_stop')
+        for value in ('"30s"', '"2d"', 'true'):
+            with self.subTest(value):
+                self.assert_refused(BASE + GUEST + 'role = "on_demand"\n' + f'idle_stop = {value}\n',
+                                    'host.guest[1].idle_stop')
 
     def test_commands(self) -> None:
         for value in ('"/bin/x --all"', '[]', '["x"]', '["/bin/x", 1]', '["-x"]', '[""]'):

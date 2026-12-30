@@ -255,6 +255,7 @@ A VM or container on the host. A guest that runs without being listed here count
 | `stop_timeout` | how long it may take to shut down | as `host.sleep.guest_stop_timeout` | 10s to 1h |
 | `traffic_limit` | traffic above this counts as use | as `host.sleep.traffic_limit` | 1 B/s to 1 GiB/s |
 | `reclaimable` | a GPU claim may shut it down, never by force | `false` | `true`, `false` |
+| `idle_stop` | after this long without traffic above its limit, a console, or a wish, hostnap asks this guest to shut down; only valid with role = "on_demand" | not set | 1m to 1d |
 
 ## `[[host.gpu]]`
 

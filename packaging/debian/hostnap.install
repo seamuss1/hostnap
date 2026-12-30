@@ -1,0 +1,3 @@
+packaging/bin/hostnap usr/bin
+packaging/bin/hostnapd usr/sbin
+src/hostnap usr/share/hostnap

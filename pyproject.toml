@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hostnap"
+description = "Lets a Proxmox VE host sleep when nobody uses it, and wakes it on demand"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "The hostnap authors" }]
+keywords = ["proxmox", "power", "wake-on-lan", "ipmi", "homelab"]
+classifiers = [
+  "Environment :: No Input/Output (Daemon)",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Power (UPS)",
+]
+dependencies = []
+dynamic = ["version"]
+
+[project.scripts]
+hostnap = "hostnap.cli:main"
+hostnapd = "hostnap.daemon:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "hostnap.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"hostnap.web" = ["*"]
+"hostnap.sim" = ["*.pem"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "SIM108"]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/hostnap"]
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_return_any = false

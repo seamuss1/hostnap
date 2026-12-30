@@ -1,0 +1,24 @@
+Source: hostnap
+Section: admin
+Priority: optional
+Maintainer: The hostnap authors <39867679+seamuss1@users.noreply.github.com>
+Homepage: https://github.com/seamuss1/hostnap
+Build-Depends: debhelper-compat (= 13), dh-python, dh-sequence-installsysusers, dh-sequence-python3,
+ python3 (>= 3.11), tzdata
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: hostnap
+Architecture: all
+Depends: iproute2, iputils-ping, python3 (>= 3.11), tzdata, ${misc:Depends}, ${python3:Depends}
+Pre-Depends: ${misc:Pre-Depends}
+Recommends: ipmitool, openssh-client
+Description: let a Proxmox VE host sleep when nobody uses it, and wake it on demand
+ hostnap runs on a small machine that is always on and looks after one big
+ Proxmox VE host. It shuts the host down in good order when nobody uses it,
+ and wakes it on demand or on a schedule. It can also run backups in a fixed
+ window and lend out graphics cards for a limited time.
+ .
+ After the installation nothing happens until you run "hostnap setup". Then
+ hostnap only watches. It switches nothing off before you have run a drill and
+ armed it.

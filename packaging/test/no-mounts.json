@@ -1,0 +1,19 @@
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "syscalls": [
+    {
+      "names": [
+        "mount"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 13,
+      "args": [
+        {
+          "index": 3,
+          "value": 540672,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    }
+  ]
+}

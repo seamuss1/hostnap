@@ -1,0 +1,102 @@
+# hostnap in a Proxmox VE cluster, with IPMI and a nightly backup window.
+#
+# "atlas" (192.0.2.10) is a small cluster member that stays on; the controller (192.0.2.5) runs
+# there as a container. "titan" (192.0.2.20) is the big member that sleeps. The cluster must
+# keep its quorum without titan: "hostnap check" counts the votes.
+
+[controller]
+time_zone = "America/New_York"
+
+[host]
+name = "titan"
+address = "192.0.2.20"
+
+[host.proxmox]
+endpoints = [                           # the member that stays on comes first
+  "https://atlas.example.net:8006",
+  "https://titan.example.net:8006",
+]
+token_file = "/etc/hostnap/proxmox-token"
+ca_file = "/etc/hostnap/pve-root-ca.pem"    # a copy of /etc/pve/pve-root-ca.pem
+
+[host.power]
+driver = "ipmi"
+address = "192.0.2.30"                  # the management controller, not the host
+user = "hostnap"                        # an account with operator rights is enough
+password_file = "/etc/hostnap/ipmi-password"
+
+# Optional. With SSH, hostnap can read the kernel's boot id and never mistakes one boot of the
+# host for another. Without it, the time since the last boot decides.
+[host.ssh]
+user = "hostnap"
+key_file = "/etc/hostnap/ssh-key"
+known_hosts_file = "/etc/hostnap/known_hosts"
+
+[host.sleep]
+idle = "45m"
+fault_tolerance = "1h"                  # something broken keeps the host awake no longer than this
+
+[[host.guest]]
+vmid = 4101
+name = "database"
+traffic_limit = "150 KiB/s"
+stop_order = 90                         # last, after everything that uses it
+stop_timeout = "10m"
+
+[[host.guest]]
+vmid = 4102
+name = "wiki"
+stop_order = 10
+
+[[host.guest]]
+vmid = 4103
+name = "metrics"
+role = "ignore"                         # its steady traffic is not use
+
+# A program of your own that says whether the host is busy.
+[[host.check]]
+name = "build-queue"
+command = ["/usr/local/lib/hostnap/build-queue", "--count"]
+kind = "job"                            # delays sleep without restarting the idle time
+
+# The machines that backup commands run on. They need systemd and nothing from hostnap.
+[[backup.target]]
+name = "database"
+guest = 4101
+address = "192.0.2.41"
+user = "jobs"                           # a user of its own; "backup" cannot log in on Debian
+key_file = "/etc/hostnap/ssh-key"
+known_hosts_file = "/etc/hostnap/known_hosts"
+
+# Wakes the host at 02:30, runs the jobs one after another, and lets the host sleep again.
+[[backup.window]]
+name = "nightly"
+at = "02:30"
+catch_up = "3h"                         # after an outage the window may still open until 05:30
+start_deadline = "4h"                   # a job that could not start by then is given up
+
+[[backup.window.job]]
+name = "database-dump"
+kind = "command"
+target = "database"
+command = ["/usr/local/bin/dump-database", "--all"]
+verify = ["/usr/local/bin/verify-dump", "--newest"]     # "ok" then means a good backup
+max_runtime = "1h"
+
+[[backup.window.job]]
+name = "offsite-copy"
+kind = "unit"
+target = "database"
+unit = "offsite-copy.service"           # disable its own timer: hostnap starts it now
+needs = ["database-dump"]
+max_runtime = "90m"
+
+[[backup.window.job]]
+name = "guests"
+kind = "vzdump"
+guests = [4101, 4102]
+storage = "backup1"
+max_runtime = "45m"                     # for each guest
+
+[notify]
+command = ["/usr/local/lib/hostnap/notify"]     # gets the alert as JSON on its input

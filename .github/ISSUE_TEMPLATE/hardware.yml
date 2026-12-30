@@ -1,0 +1,60 @@
+name: Proven hardware
+description: You have run a drill. It passed, or it did not. Both help others.
+title: 'Hardware: '
+labels: [hardware]
+body:
+  - type: markdown
+    attributes:
+      value: Please leave out serial numbers, addresses and names of your network.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine or board
+      description: Maker, model and version of the firmware.
+    validations:
+      required: true
+  - type: dropdown
+    id: way
+    attributes:
+      label: Way to wake
+      options: [IPMI, Redfish, Wake-on-LAN, A command of my own]
+    validations:
+      required: true
+  - type: dropdown
+    id: proof
+    attributes:
+      label: What shows that it is off?
+      options: [The management controller, A watt meter, Silence (presumed_off), My own command]
+    validations:
+      required: true
+  - type: input
+    id: card
+    attributes:
+      label: Network card
+      description: Only for Wake-on-LAN. The driver, from "ethtool -i" with the name of your card.
+  - type: dropdown
+    id: result
+    attributes:
+      label: The drill
+      options: [Passed, Passed after I had changed something, Failed]
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: The last lines of "hostnap drill"
+      description: They have the times. If it failed, they say at which step.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What did you have to set?
+      description: Settings in the firmware, on the host or in hostnap.
+  - type: input
+    id: version
+    attributes:
+      label: Version of hostnap
+    validations:
+      required: true

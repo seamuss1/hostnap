@@ -1,0 +1,6 @@
+#!/bin/sh
+# A backup that takes a while. Every run leaves a line behind, so that a second one would be seen.
+set -e
+echo begun >> /home/jobs/photos
+sleep "$1"
+echo ended >> /home/jobs/photos

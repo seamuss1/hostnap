@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security hole, or a broken promise
+    url: https://github.com/seamuss1/hostnap/security/advisories/new
+    about: Please report these in private.
+  - name: Troubleshooting
+    url: https://github.com/seamuss1/hostnap/blob/main/docs/troubleshooting.md
+    about: It never sleeps, it does not wake, the drill fails and more. Many answers are here.

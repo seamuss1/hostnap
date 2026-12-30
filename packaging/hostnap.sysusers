@@ -1,0 +1,2 @@
+# The service runs as this user. Members of the group may use the "hostnap" command without sudo.
+u hostnap - "hostnap service" /var/lib/hostnap /usr/sbin/nologin

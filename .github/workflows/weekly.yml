@@ -1,0 +1,32 @@
+name: Every power cut
+
+# The checks of a pull request cut the power at a sample of all moments. This tries every one of them.
+on:
+  schedule:
+    - cron: '23 1 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: every-power-cut
+  cancel-in-progress: true
+
+jobs:
+  cuts:
+    name: Part ${{ matrix.part }} of 8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --quiet --file tests/dev.Dockerfile --tag hostnap-dev .
+      - run: >-
+          docker run --rm --shm-size=1g --volume "$PWD:/repo:ro" hostnap-dev
+          sh tests/all_cuts.sh "${{ matrix.part }}/8"

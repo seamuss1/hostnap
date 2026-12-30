@@ -1,0 +1,172 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:        # release.yml runs all of this first
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Tests on Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the container that the tests run in
+        run: docker build --quiet --file tests/dev.Dockerfile --build-arg "PYTHON=${{ matrix.python }}" --tag hostnap-dev .
+      - name: Run all tests
+        run: docker run --rm --volume "$PWD:/repo:ro" hostnap-dev sh -c 'python -m unittest tests/test_*.py'
+
+  style:
+    name: Style, types, addresses and secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0        # a secret in an old commit is public as well
+          persist-credentials: false
+      - run: pipx run ruff==0.17.8 check .
+      - run: pipx run mypy==2.5.0
+      - name: Only addresses that are set aside for documentation
+        run: python3 packaging/ci/check_addresses.py
+      - name: No secrets, now and in all commits
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --env GIT_CONFIG_COUNT=1
+          --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/repo
+          ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --no-banner --redact --verbose --config /repo/packaging/ci/gitleaks.toml
+      - name: Shell scripts
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo
+          koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f
+          --external-sources --source-path=SCRIPTDIR --exclude=SC1091
+          packaging/build-deb.sh packaging/install.sh packaging/database.sh packaging/test/run.sh
+          packaging/test/common.sh packaging/test/package.sh packaging/test/script.sh
+          packaging/test/trouble.sh packaging/test/container.sh
+          packaging/debian/preinst packaging/debian/postinst packaging/debian/prerm packaging/debian/postrm
+          tests/all_cuts.sh tests/contract/run.sh tests/acceptance/run.sh
+          tests/acceptance/desk/check-photos tests/acceptance/desk/save-database
+          tests/acceptance/desk/save-photos
+      - name: Workflows
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+
+  package:
+    name: Build the package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build it
+        run: sh packaging/build-deb.sh dist
+      - name: The same source gives the same package
+        run: |
+          docker buildx prune --all --force > /dev/null
+          find src -exec touch {} +
+          sh packaging/build-deb.sh again
+          diff --recursive dist again
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: dist/*.deb
+          if-no-files-found: error
+
+  install:
+    name: Install, upgrade and remove on ${{ matrix.image }}
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'debian:13', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - run: sh packaging/test/run.sh package dist/hostnap_*_all.deb "${{ matrix.image }}"
+      - name: Two installations, an older version over a newer one, and refused starts
+        run: sh packaging/test/run.sh trouble dist/hostnap_*_all.deb "${{ matrix.image }}"
+      - name: In a container that may not mount anything
+        if: matrix.image == 'debian:12'
+        run: sh packaging/test/run.sh container dist/hostnap_*_all.deb
+
+  install-script:
+    name: Install without the package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sh packaging/test/run.sh script debian:13
+
+  contract:
+    name: Real systemd, SSH and terminal of ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'debian:13', 'ubuntu:24.04']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash tests/contract/run.sh "${{ matrix.image }}"
+
+  acceptance:
+    name: Sleep, wake, backup and claims with the package
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      - run: bash tests/acceptance/run.sh dist/hostnap_*_all.deb
+
+  demo:
+    name: The demo container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --file packaging/demo/Dockerfile --tag hostnap-demo .
+      - name: It shows the status page
+        run: |
+          docker run --detach --name hostnap-demo --publish 127.0.0.1:8080:8080 hostnap-demo
+          curl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-all-errors \
+            --output page.html http://localhost:8080/
+          grep titan page.html
+          docker exec hostnap-demo hostnap why
+          docker stop --timeout 90 hostnap-demo
+          test "$(docker inspect --format '{{.State.ExitCode}}' hostnap-demo)" = 0

@@ -1,0 +1,43 @@
+#!/usr/bin/make -f
+# The build has no tests of its own: they run before it, in .github/workflows/ci.yml.
+export PYTHONDONTWRITEBYTECODE = 1
+export PYTHONPATH = src
+
+%:
+	dh $@ --buildsystem=none
+
+execute_after_dh_auto_build:
+	python3 packaging/generate.py man build
+	python3 packaging/generate.py completion build/hostnap.bash
+
+execute_after_dh_install:
+	install -D -m 0644 packaging/hostnapd.service debian/hostnap/usr/lib/systemd/system/hostnapd.service
+	install -D -m 0644 packaging/hostnapd-retry.timer debian/hostnap/usr/lib/systemd/system/hostnapd-retry.timer
+	install -D -m 0644 packaging/hostnap.sysusers debian/hostnap/usr/lib/sysusers.d/hostnap.conf
+	install -D -m 0644 build/hostnap.bash debian/hostnap/usr/share/bash-completion/completions/hostnap
+	# In a folder of their own, as in the source, so that the links between them work.
+	install -D -m 0644 -t debian/hostnap/usr/share/doc/hostnap/docs docs/*.md
+
+# preinst has to know which databases this version can read.
+override_dh_installdeb:
+	dh_installdeb --define DATABASE=@packaging/database.sh \
+		--define OWN_FORMAT=$$(python3 -c 'from hostnap.store import MIGRATIONS; print(len(MIGRATIONS))')
+
+# postinst and prerm start and stop the service, because an upgrade first has to look whether the new
+# version accepts the configuration.
+override_dh_installsystemd:
+	dh_installsystemd --no-start --no-stop-on-upgrade
+
+override_dh_installdocs:
+	dh_installdocs CHANGELOG.md $(wildcard README.md SECURITY.md)
+
+override_dh_compress:
+	dh_compress --exclude=examples --exclude=.md
+
+override_dh_python3:
+	dh_python3 --no-shebang-rewrite
+	dh_python3 /usr/share/hostnap
+
+# CHANGELOG.md is one of the documents. Debian's tools could not read it as a changelog.
+override_dh_installchangelogs:
+	dh_installchangelogs --exclude=CHANGELOG.md

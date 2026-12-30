@@ -1,0 +1,3 @@
+#!/bin/sh
+# Is the newest backup of the photos complete? The line shows that somebody has asked.
+test "$(tail -n 1 /home/jobs/photos)" = ended && echo checked >> /home/jobs/photos

@@ -1,0 +1,53 @@
+#!/bin/sh
+set -e
+
+. /usr/share/debconf/confmodule
+
+# Prints the name of the host and its phase, or nothing if hostnap does not answer.
+ask_hostnap() {
+    timeout 20 hostnap --json status 2> /dev/null | python3 -I -c '
+import json, sys
+found = json.load(sys.stdin)
+print(found["host"], found["phase"])' 2> /dev/null || true
+}
+
+# Without hostnap nobody wakes the host again. The question comes while hostnap still runs, so that
+# the owner can still use it. Where nobody can be asked, a warning has to do.
+ask_before_leaving() {
+    host=$1
+    db_fset hostnap/remove-while-off seen false
+    db_subst hostnap/remove-while-off host "$host"
+    if db_input critical hostnap/remove-while-off; then
+        db_go
+        db_get hostnap/remove-while-off
+        if [ "$RET" != true ]; then
+            echo "hostnap: Nothing was removed. Run \"hostnap wake --wait\" first, then remove it again." >&2
+            exit 1
+        fi
+    else
+        {
+            echo "hostnap: WARNING: $host is off or on its way there, and nothing will wake it any more."
+            echo 'hostnap: Switch it on by hand, or install hostnap again and run "hostnap wake --wait".'
+        } >&2
+    fi
+}
+
+if [ "$1" = remove ]; then
+    if [ -e /etc/hostnap/hostnap.toml ]; then
+        # shellcheck disable=SC2046  # two words are wanted
+        set -- $(ask_hostnap)
+        case "${2:-}" in
+            awake) ;;
+            '')
+                echo 'hostnap: hostnap did not say whether the host is on. Look after it yourself: nothing' \
+                     'will wake it any more.' >&2 ;;
+            *) ask_before_leaving "$1" ;;
+        esac
+        set -- remove
+    fi
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke stop hostnapd.service >&2 || true
+    fi
+fi
+
+#DEBHELPER#

@@ -1,0 +1,14 @@
+# hostnapd.service starts this when a start was refused (status 2). Most of the reasons go away by
+# themselves: another hostnapd that ends, a disk with a file of the configuration that comes late.
+# Status 2 comes at once and would fill the log with a try every ten seconds, so this one is slow.
+[Unit]
+Description=Another try to start hostnapd after a refusal
+# Whoever stops hostnapd stops this as well. It never works against the owner.
+PartOf=hostnapd.service
+
+[Timer]
+Unit=hostnapd.service
+OnActiveSec=60
+AccuracySec=5
+# Over once it has rung, so that the next refusal can start it again.
+RemainAfterElapse=no

@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+own_format=#OWN_FORMAT#
+
+#DATABASE#
+
+# An installation by install.sh hides the package: its unit file and its command are found first. The
+# package would seem to be installed, and the old copy would run for ever.
+stop_if_script_was_used() {
+    if [ -e /usr/local/sbin/hostnapd ]; then
+        {
+            echo 'hostnap: hostnap was installed here with install.sh, and that copy would hide the package.'
+            echo 'hostnap: Nothing was changed. Take it away first, in the folder that it came from:'
+            echo 'hostnap:   sudo packaging/install.sh --uninstall'
+            echo 'hostnap: The configuration and the records stay. Then install the package again.'
+        } >&2
+        exit 1
+    fi
+}
+
+case "$1" in
+    install | upgrade)
+        stop_if_script_was_used
+        stop_if_database_is_newer /usr/bin/python3 "$own_format"
+        ;;
+esac
+
+# For postinst: after a new installation the service may be started; at an upgrade a service that the
+# owner has stopped stays stopped.
+if [ "$1" = install ]; then
+    : > /run/hostnap-newly-installed
+fi
+
+#DEBHELPER#

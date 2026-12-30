@@ -1,0 +1,9 @@
+#!/usr/bin/python3 -I
+"""The service "hostnapd". Its modules are in a private folder, out of the way of other programs."""
+import sys
+
+sys.path.insert(0, '/usr/share/hostnap')
+
+from hostnap.daemon import main  # noqa: E402
+
+sys.exit(main())

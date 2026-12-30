@@ -1,0 +1,204 @@
+# Wake fronts
+
+A wake front is an address on the controller that stands in for a service on the host. You point your
+browser, your remote desktop or your app at it, for good. While the host is on, the front passes
+everything on. While the host sleeps, the front wakes it, and the service of a guest with it.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant F as Front on the controller
+    participant H as Host and guest
+    B->>F: open the page
+    F-->>B: "It is starting"
+    F->>H: wake up, start the guest
+    H-->>F: the service answers
+    B->>F: is it ready?
+    F-->>B: yes, load again
+    B->>F: open the page
+    F->>H: passed on
+    H-->>B: the real page
+```
+
+There are three kinds:
+
+| Kind | For | What the user sees |
+| --- | --- | --- |
+| `http` | web pages without encryption | a page that says "It is starting" and then opens the service |
+| `tcp` | remote desktop, SSH, HTTPS and most others | the program waits longer to connect |
+| `wol` | apps that send a magic packet | nothing |
+
+## A web page
+
+```toml
+[[front]]
+kind = "http"
+name = "media"
+listen = "192.0.2.5:8096"
+target = "192.0.2.41:8096"
+guest = 4001
+allow = ["192.0.2.0/24"]
+```
+
+- `listen` is an address of the controller, `target` the real service. Use numbers for both: a name can
+  only be looked up while its DNS server is on.
+- `guest` is started too if it does not run.
+- `allow` says who may use the front. Nobody else gets an answer.
+
+Now open `http://192.0.2.5:8096`. Your browser gets a small page that says how far the start is, and
+goes on to the service when it answers.
+
+### What wakes the host, and what does not
+
+Only a person who opens a page wakes the host. Many other things ask for a page all day long: monitors,
+apps in the background, a browser that loads pages ahead. If they could wake the host, it would never
+sleep.
+
+| Request | Wakes? |
+| --- | --- |
+| a page opened in a browser | yes |
+| a link to it on another page, when a person clicks it | yes |
+| the button "Wake it up" on the page of the front | yes, always |
+| a request that you list in `wake_paths` | yes |
+| `/health`, `/ping`, `/status`, `/metrics` and the like | no |
+| anything below `/api/`, `/static/` and `/assets/`, pictures, scripts | no |
+| `curl` and other programs | no |
+| the page of another site, in the background | no, with one limit |
+
+The limit: a browser tells hostnap who sent a visitor only when the front is reached over HTTPS or on
+`localhost`. Over plain `http://` in your network it says nothing, so a page on another site that the
+visitor has open can open the front in a frame, and that counts as a person. Such a page can wake the
+host, and nothing more. The [limit on automatic wakes](safety.md) holds here too, and `allow` decides
+whose browser reaches the front at all.
+
+Whoever does not wake gets an honest answer, with the status 503 and the reason:
+
+```console
+$ curl http://192.0.2.5:8096/health
+titan is asleep.
+```
+
+To let a program wake the host, name its request:
+
+```toml
+[[front]]
+kind = "http"
+name = "jobs"
+listen = "192.0.2.5:8080"
+target = "192.0.2.41:8080"
+guest = 4001
+allow = ["192.0.2.0/24"]
+mode = "hold"
+wake_paths = ["POST /api/run"]
+ready_path = "/health"
+```
+
+`mode = "hold"` keeps the request until the service is up, for up to `wait` (15 minutes), and sends it
+on exactly once. Use it for programs. The usual `mode = "page"` is for people. Your program must be
+patient enough itself.
+
+`ready_path` is what hostnap asks to see whether the service is up. Choose something that costs the
+service little.
+
+### With a reverse proxy
+
+If you have a proxy such as nginx, Caddy or Traefik, put it in front of the wake front:
+
+```text
+browser -> your proxy (HTTPS, login) -> wake front -> service
+```
+
+Some services believe a header like `Remote-User`, which a proxy sets after a login. The front removes
+such headers, so that nobody can write his own. Name your proxy, and what it sends gets through:
+
+```toml
+[[front]]
+kind = "http"
+name = "media"
+listen = "192.0.2.5:8096"
+target = "192.0.2.41:8096"
+guest = 4001
+allow = ["192.0.2.5", "192.0.2.6"]
+trusted_proxies = ["192.0.2.6"]
+strip_headers = ["X-Team-*"]
+```
+
+`strip_headers` names further headers that your service takes for a login. The usual ones are removed
+anyway. Name only your proxy in `trusted_proxies`: whoever is in there can be anybody.
+
+## Remote desktop, SSH and others
+
+```toml
+[[front]]
+kind = "tcp"
+name = "desktop"
+listen = "192.0.2.5:3389"
+target = "192.0.2.42:3389"
+guest = 4002
+wake_on = "rdp"
+allow = ["192.0.2.0/24"]
+```
+
+The front accepts the connection, wakes the host, and passes everything on once the service is there.
+Your program notices only that it takes longer. Some give up too soon: then connect again after a
+minute.
+
+`wake_on` says what a client must send before the host is woken. A port scanner must not do it:
+
+| Value | Wakes when | For |
+| --- | --- | --- |
+| `rdp` | a real remote desktop client begins to talk | Windows remote desktop |
+| `tls` | a client begins an encrypted connection | HTTPS and everything with TLS |
+| `first_bytes` | the client has sent anything | most other protocols |
+| `connect` | somebody connects | SSH, where the server speaks first |
+
+With `connect`, any connection wakes the host. So `allow` may contain at most a /24 there. Better name
+single machines.
+
+HTTPS goes through such a front unopened: the certificate stays that of your service.
+
+## Magic packets
+
+Some programs send a magic packet to wake a machine before they connect. A guest that is off cannot
+hear it, but the controller can:
+
+```toml
+[[front]]
+kind = "wol"
+name = "desktop-magic-packet"
+macs = ["00:00:5E:00:53:43"]
+guest = 4002
+allow = ["192.0.2.0/24"]
+```
+
+`macs` are the hardware addresses that the program sends to, such as that of the network card of the
+guest. Nobody can prove who sent a magic packet, so it counts as automatic, see the next part.
+
+## Not too often
+
+Programs on a network knock again and again. So wakes by fronts have two limits: at least
+5 minutes between two of them (`cooldown`), and at most 12 in 24 hours (`automatic_per_day`, both in
+`[host.wake]`). When the last one is used up, you get an alert. People are not limited: `hostnap wake`,
+the button on the page, schedules and backups always work.
+
+To see who wakes your host: `hostnap events --cause wake-started --limit 50`.
+
+## What keeps the host on
+
+While the host is on, a front also tells hostnap that somebody uses it: every page that is opened,
+every remote desktop or SSH connection, every open WebSocket of the service, and every upload or stream
+that takes longer than a minute and a half. A tab with a WebSocket that somebody forgot therefore keeps
+the host on. `hostnap why` names the front and the address of the client.
+
+## Good to know
+
+- The front does not take over the address of the service. Clients have to use the address of the
+  controller.
+- Write an IP address as `target`, not a name. A name is only good while its name server answers, and a
+  name server in a guest sleeps with the host.
+- Ports below 1024 work, the service has the right for it. A port that another program of the
+  controller uses does not. `hostnap check` finds that out.
+- HTTP/2 is not passed on, and logins that belong to one connection (NTLM) do not work through an
+  `http` front. Use a `tcp` front for them.
+- The controller has to pass everything on. A Raspberry Pi can become the slowest part for big files.
+- A front has no login of its own. Everybody in `allow` can reach the service and wake the host.

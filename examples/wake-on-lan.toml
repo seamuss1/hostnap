@@ -1,0 +1,77 @@
+# hostnap with one Proxmox VE machine that is woken by Wake-on-LAN.
+#
+# The controller (a Raspberry Pi, 192.0.2.5) stays on. The host "titan" (192.0.2.20) sleeps
+# when nobody uses it. There is no cluster and no management controller.
+#
+# Copy this file to /etc/hostnap/hostnap.toml, change every address and name, then run
+#   hostnap config check
+# Nothing is switched off before you have run "hostnap drill" and "hostnap arm".
+# Settings that are not here have defaults: "hostnap config show" prints them all.
+
+[controller]
+time_zone = "Europe/Berlin"             # all times of day below are in this zone
+
+[host]
+name = "titan"                          # the node name that Proxmox shows
+address = "192.0.2.20"
+
+[host.proxmox]
+endpoints = ["https://192.0.2.20:8006"]
+token_file = "/etc/hostnap/proxmox-token"   # one line: hostnap@pve!controller=<the token>; mode 0600
+# On the host: openssl x509 -noout -fingerprint -sha256 -in /etc/pve/local/pve-ssl.pem
+# Two entries are allowed, so that a new certificate can be added before the old one goes.
+fingerprints = [
+  "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+]
+
+[host.power]
+driver = "wol"
+mac = "00:00:5E:00:53:20"               # the physical network card, not the bridge
+broadcast = "192.0.2.255"
+# Wake-on-LAN cannot tell whether the host is off. This accepts three minutes of silence after
+# hostnap's own shutdown as proof. With a metering plug, remove the line and add the table below.
+presumed_off = true
+
+# [host.power.meter]
+# url = "http://192.0.2.21"
+# mac = "00:00:5E:00:53:21"
+# password_file = "/etc/hostnap/plug-password"
+
+[host.sleep]
+idle = "30m"                            # how long nobody must have used it
+traffic_limit = "64 KiB/s"              # a guest above this is in use
+
+# Every guest belongs in this list. One that runs without being listed keeps the host awake.
+
+[[host.guest]]
+vmid = 4001
+name = "media"
+traffic_limit = "200 KiB/s"             # this one is never silent
+stop_order = 10                         # stopped first
+
+[[host.guest]]
+vmid = 4002
+name = "files"
+stop_order = 20                         # stopped after the guests that use it
+stop_timeout = "5m"
+
+[[host.guest]]
+vmid = 4003
+name = "workstation"
+role = "on_demand"                      # while it runs, somebody is using the host
+
+[[host.wake.schedule]]
+name = "evening"
+days = ["mon", "tue", "wed", "thu", "fri"]
+at = "18:00"
+until = "22:30"                         # stay on until then, used or not
+
+# Point the browser at http://192.0.2.5:8096 for good. While the host sleeps it shows a page
+# that says so, wakes the host and moves on to the service.
+[[front]]
+kind = "http"
+name = "media"
+listen = "192.0.2.5:8096"
+target = "192.0.2.41:8096"
+guest = 4001
+allow = ["192.0.2.0/24"]

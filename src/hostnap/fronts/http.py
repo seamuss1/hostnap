@@ -1,0 +1,336 @@
+"""The HTTP front: passes requests on while the service is up; otherwise says what is going on,
+and wakes the host for a person who opens a page.
+
+Every connection carries one request. That costs a local client next to nothing, and the service
+and the front can never disagree about where a request ends.
+"""
+from __future__ import annotations
+
+import socket
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import replace
+
+from ..config import HttpFront
+from ..model import HostnapError, Phase, Refused
+from ..ports import Clock
+from ..store import Store
+from . import page
+from .classify import Verdict, is_own_site, is_work, judge, wants_page
+from .limits import Deadline, Limits
+from .listener import NotServed, RelayListener, Visit
+from .message import (
+    CONTINUE,
+    END,
+    AnswerHead,
+    BadAnswer,
+    BadRequest,
+    Body,
+    HeaderRules,
+    Reply,
+    Request,
+    as_chunk,
+    parse_request,
+    request_for_service,
+)
+from .relay import Exchange, Outcome, abort, end_softly, say
+from .service import Service, State, View
+
+_NOT_UP = (502, 503, 504)     # what something in front of the service says while it is away
+_TOO_LARGE = 'The request is too large to be kept until the service is up.'
+
+
+class HttpListener(RelayListener):
+    kind = 'http'
+
+    def __init__(self, front: HttpFront, service: Service, store: Store, clock: Clock,
+                 limits: Limits, rules: HeaderRules) -> None:
+        super().__init__(front, service, store, clock, limits)
+        self._http = front
+        self._rules = rules
+        self._held = _Room(max(limits.held_bytes, front.max_body))
+
+    @property
+    def _capacity(self) -> int:
+        return self._http.max_connections
+
+    def serve(self, visit: Visit) -> None:
+        method = 'GET'
+        try:
+            head, more = self._read_head(visit.client)
+            if not head:
+                return
+            request = parse_request(head)
+            method = request.method
+            reply = self._handle(visit, request, more)
+        except BadRequest as error:
+            self._ignore('malformed', visit.peer)
+            reply = Reply(error.status, f'{error}\n'.encode())
+        if reply is not None:
+            say(visit.client, reply.encode(method), self._clock, self._limits.parting_s)
+
+    def _read_head(self, client: socket.socket) -> tuple[bytes, bytes]:
+        """The head of the request and what came with it. Empty if the client sent nothing."""
+        deadline = Deadline(self._clock, self._limits.head_s)
+        data = b''
+        while END not in data:
+            if len(data) >= self._limits.head_bytes:
+                raise BadRequest(431, 'The head of the request is too long.')
+            client.settimeout(max(deadline.left(), 0.001))
+            try:
+                more = client.recv(self._limits.head_bytes - len(data))
+            except TimeoutError:
+                raise BadRequest(408, 'The request took too long to arrive.') from None
+            if not more:
+                if data:
+                    raise BadRequest(400, 'The request is not complete.')
+                return b'', b''
+            data += more
+        head, _, rest = data.partition(END)
+        return head + END, rest
+
+    def _handle(self, visit: Visit, request: Request, more: bytes) -> Reply | None:
+        """None if the service has answered, or if there is nobody left to answer."""
+        if request.path.startswith(page.PREFIX):
+            return self._own_address(visit, request)
+        verdict = judge(request, self._http.wake_paths)
+        wake = verdict is Verdict.WAKE
+        up = self.service.ready(self._limits.glance_s)
+        if up and (not wake or self.service.view().phase is Phase.AWAKE):
+            if self._pass_on(visit, request, more, in_use=wake):
+                return None
+            up = False
+        if not wake:
+            self._ignore('foreign' if verdict is Verdict.FOREIGN else 'passive', visit.peer)
+            return self._not_there(request, verdict)
+        if up:
+            # The service answers, but the host may be on its way to sleep. The demand stops that;
+            # the request itself need not wait.
+            with suppress(HostnapError):
+                self._ask(visit, request)
+            if self._pass_on(visit, request, more, in_use=True):
+                return None
+        if self._http.mode == 'hold':
+            return self._wake_and_hold(visit, request, more)
+        try:
+            self._ask(visit, request)
+        except HostnapError as error:
+            return self._sorry(request, error)
+        return self._explain(request, self.service.view())
+
+    def _wake_and_hold(self, visit: Visit, request: Request, more: bytes) -> Reply | None:
+        """The whole request is read before anything is woken, and sent once when the service is
+        up. Nothing tells the client that it was received until the service says so itself."""
+        size = request.length if request.length is not None else self._http.max_body
+        if size > self._http.max_body:
+            raise BadRequest(413, _TOO_LARGE)
+        with self._held.reserve(size) as reserved:
+            if not reserved:
+                self._ignore('full', visit.peer)
+                return Reply(503, b'Too many requests are waiting for the service already.\n',
+                             headers=[('Retry-After', '60')])
+            body = self._read_body(visit.client, request, more)
+            try:
+                self._ask(visit, request)
+            except HostnapError as error:
+                return self._sorry(request, error)
+            visit.in_use = True
+            deadline = Deadline(self._clock, self.relay.wait_s)
+            try:
+                while True:
+                    self._wait(visit, deadline)
+                    if self._pass_on(visit, request, b'', in_use=True, held=body):
+                        return None
+            except NotServed as error:
+                if not str(error):
+                    return None
+                return self._explain(request, replace(self.service.view(), text=str(error)))
+
+    def _ask(self, visit: Visit, request: Request) -> None:
+        # Never the address that was asked for: it may contain somebody's key.
+        what = 'a page was opened' if request.method == 'GET' else f'a {request.method} request came'
+        try:
+            self.service.ask(f'{what} from {visit.peer}')
+        except HostnapError as error:
+            self._ignore('refused' if isinstance(error, Refused) else 'store', visit.peer)
+            raise
+
+    def _read_body(self, client: socket.socket, request: Request, more: bytes) -> bytes:
+        body, deadline = Body(request.length), Deadline(self._clock, self._limits.body_s)
+        kept = bytearray(body.feed(more))
+        if request.expects_continue and not body.done:
+            client.sendall(CONTINUE)
+        while not body.done and len(kept) <= self._http.max_body:
+            client.settimeout(max(deadline.left(), 0.001))
+            try:
+                data = client.recv(64 * 1024)
+            except TimeoutError:
+                raise BadRequest(408, 'The request took too long to arrive.') from None
+            if not data:
+                raise BadRequest(400, 'The request is not complete.')
+            kept += body.feed(data)
+        if len(kept) > self._http.max_body:
+            raise BadRequest(413, _TOO_LARGE)
+        return bytes(kept)
+
+    # -- passing on --
+
+    def _pass_on(self, visit: Visit, request: Request, more: bytes, *, in_use: bool,
+                 held: bytes | None = None) -> bool:
+        """False if the service did not take the connection; then nothing was sent to it. From
+        the first byte on the request counts as sent and is never repeated."""
+        with self._connected(visit) as service:
+            if service is None:
+                return False
+            if in_use:
+                self._note_use(visit)
+            visit.is_work = is_work(request)
+            exchange = Exchange(visit.client, service, self._clock, raw=False,
+                                patience=lambda: self._patience(exchange))
+            answer = AnswerHead(may_switch=request.websocket)
+            head = request_for_service(request, visit.peer, self._rules,
+                                       held=None if held is None else len(held))
+            if held is not None:
+                exchange.up.put(head + held)
+                exchange.up.over = True
+            else:
+                self._stream_body(exchange, request, head, more)
+
+            def from_service(data: bytes) -> bytes:
+                began = answer.complete
+                cleaned = answer.feed(data)
+                if answer.complete and answer.status < 500:
+                    self.service.answered()
+                elif answer.complete and not began and answer.status in _NOT_UP:
+                    self.service.doubt()
+                if answer.switched and not exchange.raw:
+                    if is_own_site(request):
+                        self._note_use(visit)
+                    exchange.raw = True
+                    exchange.up.convert, exchange.up.over = bytes, False
+                    exchange.up.put(more)
+                return cleaned
+
+            exchange.down.convert = from_service
+            try:
+                outcome = exchange.run()
+            except BadRequest:
+                if not answer.complete:
+                    raise
+                abort(visit.client)      # a second answer would end up inside the first
+                return True
+            except BadAnswer as error:
+                self.service.doubt()
+                self._finish(visit, request, Reply(502, f'The service sent an unusable answer: {error}.\n'
+                                                   .encode()))
+                return True
+            self._end(visit, request, exchange, answer, outcome)
+            return True
+
+    def _stream_body(self, exchange: Exchange, request: Request, head: bytes, more: bytes) -> None:
+        body = Body(request.length)
+
+        def from_client(data: bytes) -> bytes:
+            payload = body.feed(data)
+            exchange.up.over = body.done
+            return payload if request.length is not None else as_chunk(payload, last=body.done)
+
+        exchange.up.over = body.done
+        exchange.up.put(head if body.done else head + from_client(more))
+        exchange.up.convert = from_client
+        if request.expects_continue and not body.done:
+            exchange.down.put(CONTINUE)
+
+    def _patience(self, exchange: Exchange) -> float:
+        if exchange.raw:
+            return self._raw_patience(exchange)
+        return self._limits.answer_s if exchange.up.over else self._limits.body_s
+
+    def _end(self, visit: Visit, request: Request, exchange: Exchange, answer: AnswerHead,
+             outcome: Outcome) -> None:
+        if answer.complete:
+            if outcome is Outcome.DONE:
+                end_softly(visit.client, self._clock, self._limits.parting_s)
+            else:
+                abort(visit.client)      # never let a cut-off answer look like a whole one
+        elif outcome is Outcome.SILENT:
+            text = b'The service did not answer in time.\n' if exchange.up.over else \
+                b'The request took too long to arrive.\n'
+            self._finish(visit, request, Reply(504 if exchange.up.over else 408, text))
+        elif outcome is not Outcome.CLIENT_GONE:
+            self.service.doubt()
+            self._finish(visit, request, Reply(
+                502, b'The service closed the connection without an answer. The request may have '
+                     b'reached it and was not repeated.\n'))
+
+    def _finish(self, visit: Visit, request: Request, reply: Reply) -> None:
+        say(visit.client, reply.encode(request.method), self._clock, self._limits.parting_s)
+
+    # -- answers of the front itself --
+
+    def _own_address(self, visit: Visit, request: Request) -> Reply:
+        if request.path == page.STATUS_PATH:
+            if request.method not in ('GET', 'HEAD'):
+                return Reply(405, b'Use GET.\n', headers=[('Allow', 'GET, HEAD')])
+            return page.as_json(self._present(), self.name)
+        if request.path != page.WAKE_PATH:
+            return Reply(404, b'There is nothing at this address.\n')
+        if request.method != 'POST':
+            return Reply(405, b'Use POST.\n', headers=[('Allow', 'POST')])
+        if not is_own_site(request) or not request.get(page.MARK):
+            self._ignore('foreign', visit.peer)
+            return Reply(403, b'Only the page of this front, or a program that sends the header '
+                              b'"X-Hostnap: wake", may do this.\n')
+        try:
+            self.service.ask(f'somebody at {visit.peer} pressed the wake button', person=True)
+        except HostnapError as error:
+            return page.as_json(View(State.FAILED, _sentence(error)), self.name, 503)
+        return page.as_json(self._present(), self.name, 202)
+
+    def _present(self) -> View:
+        """The state for somebody who waits: this asks the service, but never wakes anything."""
+        self.service.ready(self._limits.glance_s)
+        return self.service.view()
+
+    def _not_there(self, request: Request, verdict: Verdict) -> Reply:
+        view = self.service.view()
+        if verdict is Verdict.FOREIGN and not wants_page(request):
+            return page.as_text(replace(view, text=f'{view.text} The page of another site cannot wake it.'),
+                                403)
+        return self._explain(request, view)
+
+    def _sorry(self, request: Request, error: HostnapError) -> Reply:
+        return self._explain(request, replace(self.service.view(), text=_sentence(error)))
+
+    def _explain(self, request: Request, view: View) -> Reply:
+        if wants_page(request):
+            return page.as_page(view, self.name)
+        if 'json' in request.get('accept').lower():
+            return page.as_json(view, self.name, 503)
+        return page.as_text(view)
+
+
+def _sentence(error: HostnapError) -> str:
+    return str(error) if isinstance(error, Refused) else 'hostnap could not record the request. Try again.'
+
+
+class _Room:
+    """Memory for requests that wait. The controller may be a very small machine."""
+
+    def __init__(self, size: int) -> None:
+        self._left = size
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def reserve(self, size: int) -> Iterator[bool]:
+        with self._lock:
+            fits = size <= self._left
+            if fits:
+                self._left -= size
+        try:
+            yield fits
+        finally:
+            if fits:
+                with self._lock:
+                    self._left += size

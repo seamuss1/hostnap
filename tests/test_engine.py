@@ -1,0 +1,1669 @@
+"""The state machine in the simulated lab: every detail of DESIGN section 4, and what the parts, the
+operator and the schedules may expect. Crashes are in test_engine_crash.py, the drill and observe
+mode in test_engine_modes.py."""
+from __future__ import annotations
+
+import unittest
+from dataclasses import replace
+from functools import partial
+from itertools import pairwise
+from typing import Any
+
+from hostnap import holds
+from hostnap.engine import report
+from hostnap.model import Blocker, Kind, Mode, Phase, Refused
+from hostnap.sim.crash import Cut, Outage, When
+from hostnap.sim.truth import Actor
+from hostnap.sim.world import PERSON, HostState
+from hostnap.store import CAUSES, DAY_S, StoreBusy, StoreError, Tx
+from tests.test_engine_support import IPMI, WOL, Lab, config
+
+MINUTE, HOUR = 60.0, 3600.0
+IDLE_S = 300.0
+SLOWLY = 'sample_max_age = "10m"'     # with check = "5m": a calmer pace for tests that last a day
+
+
+class EngineTest(unittest.TestCase):
+    def lab(self, *args: Any, **options: Any) -> Lab:
+        lab = Lab(*args, **options)
+        self.addCleanup(lab.close)
+        return lab
+
+    def asleep(self, *args: Any, **options: Any) -> Lab:
+        """A lab whose host hostnap has just put to sleep."""
+        lab = self.lab(*args, **options)
+        lab.until(Phase.ASLEEP)
+        return lab
+
+    def asked(self, lab: Lab, what: str, actor: Actor = Actor.CONTROLLER) -> list[Any]:
+        return lab.world.entries(what, actor=actor)
+
+
+class Sleeping(EngineTest):
+    def test_an_idle_host_goes_down_in_order_and_comes_back_when_asked(self) -> None:
+        lab = self.lab()
+        begun = lab.world.now
+        lab.until(Phase.DRAINING)
+        self.assertGreaterEqual(lab.world.now - begun, IDLE_S)
+        lab.until(Phase.ASLEEP)
+        stops = [entry.subject for entry in self.asked(lab, 'guest.shutdown')]
+        self.assertEqual(stops, ['guest:4001', 'guest:4101'], 'in ascending stop_order')
+        first = lab.world.entries('guest.stopped', 'guest:4001')[0].at
+        self.assertGreaterEqual(self.asked(lab, 'guest.shutdown', )[1].at, first, 'one at a time')
+        self.assertIn('nas', lab.events('guest-stopped')[1].text)
+        lab.run(HOUR)
+        self.assertEqual(lab.phase, Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertEqual(len(self.asked(lab, 'host.on')), 1)
+        self.assertEqual(set(lab.causes()) - set(CAUSES), set())
+
+    def test_the_other_way_to_ask_for_the_shutdown_is_the_bmc(self) -> None:
+        lab = self.asleep(config(power='driver = "ipmi"\naddress = "192.0.2.21"\nuser = "hostnap"\n'
+                                       'password_file = "/etc/hostnap/bmc"\nsoft_off = "bmc"'))
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'host.shutdown')], ['ipmi'])
+
+    def test_a_cluster_list_that_lags_is_never_evidence(self) -> None:
+        """The world repeats old figures in its cluster-wide list for some seconds; the drain needs the
+        guests' own word and must neither stumble over the list nor trust it."""
+        lab = self.lab()
+        lab.world.guests[4001].shutdown_s = 100.0
+        lab.until(Phase.ASLEEP)
+        gone = lab.world.entries('guest.stopped', 'guest:4001')[0].at
+        self.assertGreaterEqual(self.asked(lab, 'host.shutdown')[0].at, gone)
+
+    def test_use_starts_the_idle_time_again_and_a_job_only_delays(self) -> None:
+        lab = self.lab()
+        lab.run(200)
+        lab.part.found = [Blocker(Kind.JOB, 'job', 'A job runs.')]
+        lab.run(200)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        lab.part.found = []
+        lab.run(70)
+        self.assertNotEqual(lab.phase, Phase.AWAKE, 'the idle time went on underneath')
+
+        lab = self.lab()
+        lab.run(200)
+        lab.part.found = [Blocker(Kind.IN_USE, 'use', 'Somebody is here.')]
+        lab.run(70)
+        lab.part.found = []
+        lab.run(IDLE_S - 65)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertLess(lab.engine.snapshot.idle_s, IDLE_S)
+        lab.until(Phase.DRAINING, 130)
+
+    def test_a_full_idle_interval_follows_a_restart_a_pause_a_boot_and_a_gap(self) -> None:
+        def restart(lab: Lab) -> None:
+            lab.restart()
+
+        def pause(lab: Lab) -> None:
+            lab.tx(lambda tx: holds.pause(tx, 'owner'))
+            lab.run(61)
+            lab.tx(holds.resume)
+
+        def reboot(lab: Lab) -> None:
+            host = lab.world.host       # so quick that no look falls into the gap
+            host.post_s = host.kernel_s = host.join_s = 5.0
+            lab.world.force_off(Actor.OUTSIDER, 'reset', and_on=True)
+            lab.world.advance(20)
+
+        def nobody_looked(lab: Lab) -> None:
+            lab.world.advance(400)
+        for interrupt in (restart, pause, reboot, nobody_looked):
+            with self.subTest(interrupt.__name__):
+                # Without a guest whose traffic is measured, which would begin anew as well.
+                lab = self.lab(config(role='ignore'))
+                lab.run(IDLE_S - 50)
+                interrupt(lab)
+                since = lab.world.now
+                lab.until(Phase.DRAINING)
+                self.assertGreaterEqual(lab.world.now - since, IDLE_S - 1)
+
+    def test_no_sleep_shortly_before_a_scheduled_wake(self) -> None:
+        # The lab begins at 07:00.
+        lab = self.lab(config(wake='[[host.wake.schedule]]\nname = "soon"\nat = "07:24"'))
+        lab.run(6 * MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'wake-soon'}))
+        self.assertEqual(lab.engine.snapshot.next_wake.source, 'schedule:soon')
+        lab = self.lab(config(wake='[[host.wake.schedule]]\nname = "later"\nat = "07:40"'))
+        lab.until(Phase.DRAINING, 10 * MINUTE)
+
+    def test_the_opening_of_a_backup_window_counts_as_a_wake_too(self) -> None:
+        window = ('[[backup.window]]\nname = "nightly"\nat = "07:15"\n[[backup.window.job]]\nname = "all"\n'
+                  'kind = "vzdump"\nguests = [4001]\nstorage = "backup1"\nmax_runtime = "1h"')
+        lab = self.lab(config(more=window))
+        lab.run(6 * MINUTE)
+        self.assertEqual(lab.keys(), {'wake-soon'})
+
+    def test_after_enough_sleeps_in_a_day_the_host_stays_on(self) -> None:
+        lab = self.lab(config(check='5m', sleep=f'max_per_day = 2\n{SLOWLY}', wake='linger = "1m"'))
+        for _ in range(2):
+            lab.until(Phase.ASLEEP)
+            lab.demand()
+            lab.until(Phase.AWAKE)
+        lab.run(2 * HOUR)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'sleep-limit'}))
+        self.assertEqual(len(lab.events('sleep-limit')), 1)
+        self.assertEqual(lab.events('awake-long'), [])
+        lab.until(Phase.ASLEEP, DAY_S)
+
+    def test_a_guest_that_is_still_missing_is_not_forgotten_by_the_next_sleep(self) -> None:
+        lab = self.asleep(config(idle='2m', wake='linger = "1m"'))
+        nas = lab.world.guests[4101]
+        nas.onboot, nas.lock = False, 'migrate'
+        lab.demand()
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        nas.lock = ''
+        self.assertEqual(lab.op.guests, (4101,))
+        lab.until(Phase.ASLEEP)
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.shutdown')],
+                         ['guest:4001', 'guest:4101', 'guest:4001'], 'what does not run is not asked to stop')
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+
+    def test_a_guest_that_never_starts_is_left_to_the_owner_even_if_the_host_sleeps_often(self) -> None:
+        lab = self.asleep(config(idle='2m', wake='linger = "1m"'))
+        nas = lab.world.guests[4101]
+        nas.onboot, nas.lock = False, 'migrate'
+        for _ in range(3):
+            lab.demand()
+            lab.until(Phase.AWAKE, 20 * MINUTE)
+            lab.run(MINUTE)
+            nas.lock = ''       # a lock would keep the host awake for a while
+            nas.status = 'stopped'
+            lab.world.faults.add('pve POST */lxc/4101/status/start', 'status', times=None)
+            lab.until(Phase.ASLEEP)
+        self.assertEqual([event.detail['final'] for event in lab.events('guest-start-failed')], [False, True])
+        self.assertLess(lab.events('awake')[-1].detail['took_s'], 2 * MINUTE, 'nobody waits for it any more')
+
+    def test_without_the_time_of_the_boot_or_the_guests_there_is_no_drain(self) -> None:
+        for match in ('pve GET /nodes/titan/status', 'pve GET /nodes/titan/qemu'):
+            with self.subTest(match):
+                lab = self.lab()
+                lab.run(MINUTE)
+                lab.world.faults.add(match, 'status', times=None)
+                lab.run(3 * HOUR)
+                self.assertEqual(self.asked(lab, 'guest.shutdown'), [])
+                self.assertIn('host-unseen', lab.keys())
+
+
+class Cancelling(EngineTest):
+    def draining(self, **options: Any) -> Lab:
+        lab = self.lab(**options)
+        lab.until(Phase.DRAINING)
+        lab.run(6)      # the first guest has been asked
+        return lab
+
+    def assert_restored(self, lab: Lab) -> None:
+        lab.until(Phase.AWAKE, 10 * MINUTE)
+        lab.settled()
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+
+    def test_whoever_wants_the_host_does_not_wait_for_the_checks(self) -> None:
+        """They ask programs of the owner, and one that hangs takes a minute."""
+        lab = self.draining()
+        asked: list[Phase] = []
+        lab.part.on_blockers = lambda: asked.append(lab.op.phase)
+        lab.demand()
+        self.assertTrue(lab.run(10, lambda: lab.phase is Phase.RESTORING))
+        self.assertNotIn(Phase.DRAINING, asked)
+        self.assert_restored(lab)
+
+    def test_danger_that_shows_only_during_a_drain_counts_as_a_failure(self) -> None:
+        """Nobody wanted the host, so it must not be tried again every few minutes without a word."""
+        lab = self.lab()
+
+        def look() -> None:
+            stopped = lab.world.guests[4001].status == 'stopped'
+            lab.part.found = [Blocker(Kind.UNSAFE, 'odd', 'That is not safe.')] if stopped else []
+        lab.part.on_blockers = look
+        lab.run(3 * HOUR)
+        self.assertEqual(len(lab.events('drain-started')), 4, 'after pauses of 5, 15 and 60 minutes')
+        self.assertIn('not safe', lab.events('drain-failed')[0].text)
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+
+    def test_no_guest_is_stopped_while_the_running_tasks_are_unknown(self) -> None:
+        """Not even once that fault has been waited out."""
+        lab = self.draining()
+        lab.tx(lambda tx: tx.fault_seen('unread:tasks', 'The running tasks cannot be read.'))
+        lab.tx(lambda tx: tx.fault_tolerated('unread:tasks'))
+        lab.world.faults.add('pve GET /nodes/titan/tasks', 'status', times=None)
+        lab.run(MINUTE)
+        self.assertEqual((lab.phase, len(self.asked(lab, 'guest.shutdown'))), (Phase.DRAINING, 1))
+        self.assert_restored(lab)
+        self.assertIn('whether a backup or another task runs', lab.events('drain-failed')[0].text)
+        lab.run(5 * HOUR)
+        self.assertEqual(len(self.asked(lab, 'guest.shutdown')), 1, 'a backup could be cut off, at any time')
+        self.assertIn('host-unseen', lab.keys())
+
+    def test_the_alert_after_an_hour_does_not_promise_a_sleep_while_the_tasks_are_unknown(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve GET /nodes/titan/tasks', 'status', times=None)
+        lab.run(HOUR + 5 * MINUTE)
+        [told] = lab.events('fault-tolerated')
+        self.assertIn('titan stays on until hostnap can see what runs on it.', told.text)
+        self.assertNotIn('no longer keeps', told.text)
+
+    def test_whatever_wants_the_host_cancels_a_drain(self) -> None:
+        def console(lab: Lab) -> None:
+            lab.world.person_works('vncproxy', '4101', 60)
+        cases = {
+            'a demand': lambda lab: lab.demand(),
+            'a lease': lambda lab: lab.tx(lambda tx: holds.acquire(tx, 'me', 'work', 600)),
+            'a pause': lambda lab: lab.tx(lambda tx: holds.pause(tx, 'me')),
+            'disarm': lambda lab: lab.engine.disarm('me'),
+            'a console': console,
+            'traffic': lambda lab: lab.world.person_arrives(4101),
+            'another guest': lambda lab: lab.world.start_guest(lab.world.guests[4002], PERSON),
+        }
+        for what, do in cases.items():
+            with self.subTest(what):
+                lab = self.draining()
+                lab.world.guests[4101].shutdown_s = 100.0   # traffic needs a moment to be measured
+                do(lab)
+                self.assert_restored(lab)
+                self.assertEqual(len(lab.events('drain-cancelled')), 1)
+                self.assertEqual(lab.events('drain-failed'), [])
+                if what != 'another guest':     # that may have been a watchdog
+                    self.assertIsNone(lab.tx(lambda tx: tx.get('drain_failures')), 'use is no failure')
+
+    def test_a_demand_in_the_very_moment_of_each_commit_is_never_overlooked(self) -> None:
+        """Another thread asks while the parts are being asked, after the engine last read the holds."""
+        for phase in (Phase.AWAKE, Phase.DRAINING):
+            for when in range(2):
+                with self.subTest(phase, when=when):
+                    lab = self.lab()
+                    seen = []
+
+                    def ask(lab: Lab = lab, phase: Phase = phase, seen: list[int] = seen,
+                            when: int = when) -> None:
+                        op = lab.op
+                        idle = lab.engine._idle_s() >= IDLE_S - 60
+                        if op.phase is phase and (phase is Phase.DRAINING or idle):
+                            seen.append(1)
+                            if len(seen) == when + 1:
+                                lab.demand()
+                    lab.part.on_blockers = ask
+                    lab.run(20 * MINUTE)
+                    self.assertGreater(len(seen), when)
+                    self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+                    lab.settled()
+
+    def test_what_a_part_records_during_the_tick_stops_the_commit(self) -> None:
+        lab = self.lab()
+        lab.part.on_blockers = lambda: lab.tx(lambda tx: tx.event('claim-queued', 'A claim came in.'))
+        lab.run(20 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+
+    def test_the_commit_itself_looks_at_holds_mode_and_disk(self) -> None:
+        """Even if nothing was recorded about the change."""
+        def hold(tx: Tx) -> None:
+            tx.execute("INSERT INTO demands (id, source, reason, created, expires) "
+                       "VALUES ('d-1', 'cli', 'quietly', ?, ?)", tx.now, tx.now + HOUR)
+
+        def disarm(tx: Tx) -> None:
+            tx.set_mode(Mode.OBSERVE)
+        for change in (hold, disarm):
+            for phase, undone in ((Phase.AWAKE, 'guest.shutdown'), (Phase.DRAINING, 'host.shutdown')):
+                with self.subTest(change.__name__, phase=phase):
+                    lab = self.lab()
+                    lab.run(MINUTE)
+                    done = lab.before_commit(phase, partial(lab.tx, change))
+                    lab.run(10 * MINUTE)
+                    self.assertTrue(done)
+                    self.assertEqual(self.asked(lab, undone), [])
+
+    def test_a_demand_while_the_boot_id_is_read_is_seen(self) -> None:
+        lab = self.lab(ssh=True)
+        lab.run(MINUTE)
+        read = lab.engine._boot_id
+
+        def slowly() -> str:
+            lab.demand()
+            return read()
+        lab.engine._boot_id = slowly    # type: ignore[method-assign]
+        lab.run(20 * MINUTE)
+        self.assertEqual((lab.phase, self.asked(lab, 'guest.shutdown')), (Phase.AWAKE, []))
+
+    def test_a_drain_that_is_interrupted_again_and_again_comes_to_an_end(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.DRAINING)
+        lab.part.on_blockers = lambda: lab.tx(lambda tx: tx.event('front-ignored', 'A packet came in.'))
+        lab.until(Phase.RESTORING, 10 * MINUTE)
+        self.assert_restored(lab)
+
+    def test_a_demand_after_the_commit_waits_for_off_and_then_wakes(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.POWERING_OFF)
+        lab.world.advance(1)
+        with self.assertRaisesRegex(Refused, 'Too late'):
+            lab.tx(lambda tx: holds.acquire(tx, 'me', 'work', 600))
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertEqual(lab.boots(), 2)
+        self.assertEqual([one for one in lab.causes() if one in ('asleep', 'wake-started')],
+                         ['asleep', 'wake-started'])
+
+    def test_a_job_that_interrupts_leaves_the_idle_time_but_not_at_once(self) -> None:
+        lab = self.lab(config(idle='20m'))
+        lab.until(Phase.DRAINING)
+        lab.run(6)
+        lab.part.found = [Blocker(Kind.JOB, 'job', 'A short job runs.')]
+        lab.run(5)
+        lab.part.found = []
+        lab.until(Phase.AWAKE)
+        since = lab.world.now
+        lab.until(Phase.DRAINING)
+        self.assertTrue(200 < lab.world.now - since < 400, lab.world.now - since)
+
+    def test_only_service_guests_of_the_journal_are_started_again(self) -> None:
+        lab = self.lab(config(more='[[host.guest]]\nvmid = 4102\nname = "cache"\nrole = "ignore"'))
+        world = lab.world
+        world.guests[4101].status = 'stopped'       # was not running before the drain
+        world.add_guest(type(world.guests[4101])(4102, 'cache', type='lxc'), running=True)
+        lab.until(Phase.DRAINING)
+        lab.run(200, lambda: not world.guests[4001].running)
+        world.start_guest(world.guests[4002], PERSON)
+        lab.until(Phase.RESTORING)
+        world.shutdown_guest(world.guests[4002], PERSON, 60)
+        lab.until(Phase.AWAKE, HOUR)
+        lab.run(MINUTE)
+        self.assertEqual({vmid for vmid, guest in world.guests.items() if guest.running}, {4001, 4102})
+        self.assertEqual({entry.subject for entry in self.asked(lab, 'guest.start')}
+                         - {'guest:4001', 'guest:4102'}, set())
+
+    def test_a_guest_that_became_on_demand_is_not_started_again(self) -> None:
+        lab = self.draining()
+        lab.world.guests[4002].status = 'stopped'
+        lab.tx(lambda tx: tx.save_operation(replace(tx.operation(), guests=(4001, 4002, 4101))))
+        lab.demand()
+        self.assert_restored(lab)
+        lab.run(20 * MINUTE)
+        self.assertFalse(lab.world.guests[4002].running)
+
+    def test_a_guest_that_was_stopped_and_runs_again_is_wanted(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].shutdown_s = 100.0
+        lab.until(Phase.DRAINING)
+        lab.run(2 * MINUTE, lambda: 'nas' in lab.engine.snapshot.step)
+        lab.world._guest_process(lab.world.guests[4001])     # without a task that would show it as well
+        self.assert_restored(lab)
+        self.assertIn('media (4001) was started', lab.events('drain-cancelled')[0].text)
+
+    def test_what_a_guest_does_while_it_shuts_down_is_not_use(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4001].shutdown_s = 150.0
+        lab.until(Phase.DRAINING)
+        lab.run(6)
+        lab.world.set_traffic(4001, 5_000_000.0)    # it saves its data
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(lab.events('drain-cancelled'), [])
+
+    def test_a_guest_that_somebody_uses_is_not_asked_a_second_time(self) -> None:
+        """The first request was lost. The traffic of the guest is not that of its shutdown."""
+        lab = self.lab()
+        lab.world.faults.add('pve POST */qemu/4001/status/shutdown', 'drop')
+        lab.until(Phase.DRAINING)
+        lab.run(6)
+        lab.world.person_arrives(4001)
+        self.assert_restored(lab)
+        self.assertEqual(self.asked(lab, 'guest.shutdown'), [])
+        self.assertIn('media (4001) is in use', lab.events('drain-cancelled')[0].text)
+
+    def test_a_guest_that_cannot_be_read_has_not_stopped(self) -> None:
+        lab = self.draining()
+        lab.world.faults.add('pve GET */qemu/4001/status/current', 'garbage', times=None)
+        lab.run(2 * MINUTE)
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.shutdown')], ['guest:4001'])
+        self.assertEqual(lab.events('guest-stopped'), [])
+
+    def test_the_engine_itself_needs_the_word_of_each_guest(self) -> None:
+        """Even if no probe reports the guest that cannot be read."""
+        lab = self.draining()
+        lab.engine._parts = (lab.part,)
+        lab.world.faults.add('pve GET */qemu/4001/status/current', 'garbage', times=None)
+        lab.run(2 * MINUTE)
+        self.assertEqual(len(self.asked(lab, 'guest.shutdown')), 1)
+
+    def test_a_guest_that_stays_unreadable_is_not_asked_and_ends_the_drain(self) -> None:
+        """The one whose turn has not come yet: nobody knows whether it runs."""
+        lab = self.draining()
+        lab.engine._parts = (lab.part,)
+        lab.world.faults.add('pve GET */lxc/4101/status/current', 'garbage', times=None)
+        lab.until(Phase.RESTORING, 10 * MINUTE)
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.shutdown')], ['guest:4001'])
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+        [failed] = lab.events('drain-failed')
+        self.assertIn('It is not known whether nas (4101) has stopped.', failed.text)
+
+    def test_the_last_guest_that_was_stopped_is_the_first_to_start(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'refuse', times=None)
+        lab.until(Phase.POWERING_OFF)
+        lab.demand()
+        self.assert_restored(lab)
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.start')],
+                         ['guest:4101', 'guest:4001'])
+
+    def test_a_new_fault_holds_a_drain_up_and_ends_it_if_it_stays(self) -> None:
+        for lasting in (False, True):
+            with self.subTest(lasting=lasting):
+                lab = self.draining()
+                lab.part.found = [Blocker(Kind.FAULT, 'odd', 'Something is odd.')]
+                lab.run(60)
+                self.assertEqual((lab.phase, len(self.asked(lab, 'guest.shutdown'))), (Phase.DRAINING, 1))
+                if lasting:
+                    lab.until(Phase.RESTORING, 5 * MINUTE)
+                    self.assert_restored(lab)
+                else:
+                    lab.part.found = []
+                    lab.until(Phase.ASLEEP)
+
+    def test_one_silent_look_is_no_reason_to_give_up(self) -> None:
+        lab = self.draining()
+        lab.world.faults.add('pve GET *', 'drop', times=12)
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(lab.events('drain-cancelled') + lab.events('drain-failed'), [])
+
+    def test_a_host_that_falls_silent_for_good_ends_the_drain_and_gets_its_guests_back(self) -> None:
+        lab = self.draining()
+        fault = lab.world.faults.add('pve GET *', 'refuse', times=None)
+        lab.until(Phase.RESTORING)
+        lab.world.faults.remove(fault)
+        self.assert_restored(lab)
+        self.assertEqual(len(lab.events('drain-failed')), 1)
+
+
+class Failing(EngineTest):
+    def test_sleeps_that_are_undone_again_and_again_become_rare_and_are_told(self) -> None:
+        """Whatever undoes them. Once or twice may be chance, or a person."""
+        def reboots(lab: Lab) -> None:
+            off = lab.world._powers_off
+
+            def off_and_on() -> None:
+                off()
+                lab.world.after(1, lambda: lab.world.power_on(Actor.HOST, 'firmware'))
+            lab.world._powers_off = off_and_on  # type: ignore[method-assign]
+
+        def started_again(lab: Lab) -> None:
+            stopped, media = lab.world._guest_stopped, lab.world.guests[4001]
+
+            def and_started(guest: Any) -> None:
+                stopped(guest)
+                if guest is media:
+                    lab.world.after(8, lambda: lab.world._guest_process(media))
+            lab.world._guest_stopped = and_started  # type: ignore[method-assign]
+
+        def found(kind: Kind, lab: Lab) -> None:
+            def look() -> None:
+                stopped = lab.world.guests[4001].status == 'stopped'
+                lab.part.found = [Blocker(kind, 'odd', 'Something odd.')] if stopped else []
+            lab.part.on_blockers = look
+        cases = {'went down and is on again': reboots, 'media (4001) was started': started_again,
+                 'Something odd': partial(found, Kind.JOB), 'odd.': partial(found, Kind.FAULT)}
+        for why, spoil in cases.items():
+            with self.subTest(why):
+                lab = self.lab(config(idle='10m', check='5m', sleep=SLOWLY))
+                spoil(lab)
+                lab.run(11 * HOUR)
+                self.assertIn(why, lab.events('drain-failed')[0].text)
+                begun = [event.at for event in lab.events('drain-started')]
+                self.assertTrue(5 <= len(begun) <= 7, lab.story())
+                self.assertGreaterEqual(begun[-1] - begun[-2], 4 * HOUR)
+                self.assertEqual(len(lab.events('drain-cancelled')), 0 if why == 'odd.' else 2)
+                self.assertNotIn('Nothing keeps it on', lab.story())
+                self.assertLessEqual(lab.boots(), 8)
+
+    def test_a_guest_that_cannot_be_read_is_not_another_set_of_guests(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].ignores_shutdown = True
+        lab.run(2 * HOUR, lambda: len(lab.events('drain-failed')) == 2)
+        lab.until(Phase.AWAKE)
+        lab.world.faults.add('pve GET */qemu/4001/status/current', 'garbage', times=6)
+        lab.run(5 * MINUTE)
+        self.assertIn('drain-backoff', lab.keys())
+
+    def test_the_pause_after_a_failure_is_as_long_as_before_when_the_clock_is_set(self) -> None:
+        def restarted(lab: Lab) -> None:
+            lab.run(8 * MINUTE)
+            lab.restart()
+            lab.clock.reboot()
+        changes = {f'{jump_s:.0f} s': partial(lambda lab, jump_s: lab.clock.jump(jump_s), jump_s=jump_s)
+                   for jump_s in (180 * DAY_S, HOUR, -HOUR)}
+        for what, change in {**changes, 'a new boot of the controller': restarted}.items():
+            with self.subTest(what):
+                lab = self.lab()
+                lab.world.guests[4101].ignores_shutdown = True
+                lab.run(2 * HOUR, lambda lab=lab: len(lab.events('drain-failed')) == 2)
+                failed = lab.world.now
+                change(lab)
+                lab.until(Phase.AWAKE)
+                lab.until(Phase.DRAINING)
+                self.assertAlmostEqual(lab.world.now - failed, 15 * MINUTE, delta=70)
+
+    def test_a_failed_sleep_is_followed_by_a_full_idle_interval(self) -> None:
+        lab = self.lab(config(idle='20m', role='ignore'))
+        lab.world.guests[4001].ignores_shutdown = True
+        lab.run(HOUR, lambda: bool(lab.events('drain-failed')))
+        failed = lab.world.now
+        lab.until(Phase.AWAKE)
+        lab.until(Phase.DRAINING)
+        self.assertGreaterEqual(lab.world.now - failed, 20 * MINUTE)
+
+    def test_a_completed_sleep_forgets_earlier_failures(self) -> None:
+        lab = self.lab()
+        nas = lab.world.guests[4101]
+        nas.ignores_shutdown = True
+        lab.run(2 * HOUR, lambda: len(lab.events('drain-failed')) == 2)
+        nas.ignores_shutdown = False
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        nas.ignores_shutdown = True
+        lab.run(HOUR, lambda: len(lab.events('drain-failed')) == 3)
+        failed = lab.world.now
+        lab.until(Phase.AWAKE)
+        lab.until(Phase.DRAINING)
+        self.assertLess(lab.world.now - failed, 14 * MINUTE)
+
+    def test_a_guest_that_ignores_the_shutdown_is_named_and_the_pauses_grow(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].ignores_shutdown = True
+        lab.run(10.5 * HOUR)
+        failures = lab.events('drain-failed')
+        self.assertTrue(all('nas (4101)' in event.text and event.detail['key'] == 'drain:4101'
+                            for event in failures))
+        gaps = [round((after.at - before.at) / 60) for before, after in pairwise(failures)]
+        # Each drain takes four minutes until it is given up, and then the pause begins.
+        self.assertEqual([round(gap - 4, -1) for gap in gaps[1:]], [20, 60, 240, 240])
+        self.assertTrue(9 <= gaps[0] <= 11, gaps)
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+        lab.settled()
+        lab.run(20 * MINUTE)
+        self.assertEqual(lab.keys(), {'drain-backoff'})
+        # Another set of guests is another chance.
+        lab.world.guests[4101].ignores_shutdown = False
+        lab.world.shutdown_guest(lab.world.guests[4101], PERSON, 60)
+        lab.until(Phase.ASLEEP, 20 * MINUTE)
+
+    def test_a_guest_that_stops_after_all_is_started_again(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].shutdown_s = 400.0
+        lab.until(Phase.DRAINING)
+        lab.until(Phase.AWAKE, 5 * MINUTE)
+        self.assertTrue(lab.world.guests[4101].running)
+        lab.run(20 * MINUTE, lambda: bool(lab.world.entries('guest.stopped', 'guest:4101')))
+        self.assertEqual(len(lab.events('drain-failed')), 1)
+        lab.run(3 * MINUTE)
+        lab.settled()
+        self.assertIn('nas', lab.events('guest-started')[-1].text)
+
+    def test_a_refused_shutdown_ends_the_drain_at_once(self) -> None:
+        for match, name in (('pve POST */lxc/4101/status/shutdown', 'nas'),
+                            ('pve POST /nodes/titan/status', 'It could not be asked')):
+            with self.subTest(match):
+                lab = self.lab()
+                lab.world.faults.add(match, 'status', status=403)
+                lab.until(Phase.RESTORING)
+                lab.until(Phase.AWAKE)
+                lab.settled()
+                self.assertIn(name, lab.events('drain-failed')[0].text)
+                self.assertIn(name, lab.engine.snapshot.last_failure)
+
+    def test_a_guest_that_is_locked_for_hours_starts_when_the_lock_is_gone(self) -> None:
+        """A backup that Proxmox itself makes of a large guest, for example. hostnap used to give up
+        after 25 minutes, and the guest stayed down until the next wake."""
+        lab = self.asleep()
+        nas = lab.world.guests[4101]
+        nas.onboot, nas.lock = False, 'backup'
+        lab.demand()
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        lab.tx(lambda tx: holds.acquire(tx, 'me', 'work', 6 * HOUR))
+        lab.run(3 * HOUR)
+        [failed] = lab.events('guest-start-failed')
+        self.assertIn('tries again later', failed.text)
+        nas.lock = ''
+        lab.run(15 * MINUTE)
+        lab.settled()
+        self.assertEqual((len(lab.events('guest-started')), len(lab.events('guest-start-failed'))), (1, 1))
+
+    def test_a_lock_that_never_goes_is_left_to_the_owner_in_the_end(self) -> None:
+        lab = self.asleep()
+        nas = lab.world.guests[4101]
+        nas.onboot, nas.lock = False, 'migrate'
+        lab.demand()
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        lab.tx(lambda tx: holds.acquire(tx, 'me', 'work', 12 * HOUR))
+        lab.run(8 * HOUR)
+        failed = lab.events('guest-start-failed')
+        self.assertEqual([event.detail['final'] for event in failed], [False, True])
+        self.assertEqual(lab.op.guests, ())
+
+    def test_a_guest_that_does_not_start_again_is_reported_and_holds_nobody_up(self) -> None:
+        lab = self.asleep()
+        nas = lab.world.guests[4101]
+        nas.onboot = False
+        lab.world.faults.add('pve POST */lxc/4101/status/start', 'status', times=None)
+        lab.demand()
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        lab.tx(lambda tx: holds.acquire(tx, 'me', 'work', 2 * HOUR))
+        lab.settled([4001])
+        lab.run(HOUR)
+        failed = lab.events('guest-start-failed')
+        self.assertEqual(len(failed), 3)
+        self.assertIn('nas (4101)', failed[0].text)
+        self.assertIn('leaves it to you', failed[-1].text)
+        self.assertEqual(lab.op.guests, ())
+
+    def test_guests_that_failed_to_start_are_tried_again_later(self) -> None:
+        lab = self.asleep()
+        nas = lab.world.guests[4101]
+        nas.onboot, nas.lock = False, 'migrate'
+        lab.demand()
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        nas.lock = ''
+        lab.run(10 * MINUTE)
+        lab.settled()
+        self.assertEqual(len(lab.events('guest-started')), 1)
+
+
+class SwitchingOff(EngineTest):
+    def test_a_late_off_is_a_finished_sleep(self) -> None:
+        lab = self.lab()
+        lab.world.host.shutdown_s = 2 * HOUR
+        lab.until(Phase.POWERING_OFF)
+        lab.run(10 * MINUTE)
+        self.assertEqual(len(lab.events('power-off-slow')), 1)
+        lab.until(Phase.ASLEEP, 3 * HOUR)
+        lab.run(HOUR)
+        self.assertEqual((lab.phase, lab.boots()), (Phase.ASLEEP, 1))
+        self.assertEqual(len(lab.events('power-off-slow')), 1)
+
+    def test_a_host_that_hangs_is_never_forced_and_reported_once(self) -> None:
+        lab = self.lab(config(check='2m', sleep=SLOWLY))
+        lab.world.host.hangs_on_shutdown = True
+        lab.until(Phase.POWERING_OFF)
+        lab.run(12 * HOUR)
+        self.assertEqual((lab.phase, len(lab.events('power-off-slow'))), (Phase.POWERING_OFF, 1))
+        self.assertEqual((lab.world.entries('host.forced'), lab.events('awake-long')), ([], []))
+        self.assertEqual(len(self.asked(lab, 'host.shutdown')), 1)
+        lab.world.force_off(Actor.OUTSIDER, 'button')
+        lab.until(Phase.ASLEEP)
+
+    def test_failed_reads_while_waiting_are_no_news(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.POWERING_OFF)
+        lab.world.faults.add('ipmi chassis power status', 'garbage', times=8)
+        lab.world.faults.add('pve GET *', 'garbage', times=8)
+        lab.until(Phase.ASLEEP)
+        self.assertEqual((len(self.asked(lab, 'host.shutdown')), lab.boots()), (1, 1))
+        self.assertEqual(lab.events('drain-failed') + lab.events('drain-cancelled'), [])
+
+    def test_a_request_that_never_arrived_is_asked_again_after_a_look(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop')
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(len(self.asked(lab, 'host.shutdown')), 1)
+
+    def test_a_request_that_arrived_without_an_answer_is_not_repeated(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'lose_reply')
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(len(self.asked(lab, 'host.shutdown')), 1)
+
+    def test_the_failure_of_a_second_request_says_nothing_about_the_first(self) -> None:
+        """The first one arrived and its answer was lost. The host goes down, however slowly, so it is too
+        late to cancel, and going off is a finished sleep."""
+        def answer_lost(lab: Lab) -> None:
+            lab.until(Phase.POWERING_OFF)
+
+        def process_died(lab: Lab) -> None:
+            lab.until(Phase.POWERING_OFF)
+            op = lab.op
+            lab.tx(lambda tx: tx.save_operation(replace(op, step='asking', sent={
+                name: at for name, at in op.sent.items() if name != 'power-off'})))
+            lab.restart()
+        for first, power, second in ((answer_lost, IPMI, {'effect': 'refuse'}),
+                                     (answer_lost, IPMI, {'effect': 'status', 'status': 403}),
+                                     (process_died, IPMI, {'effect': 'refuse'}),
+                                     (answer_lost, WOL, {'effect': 'refuse'})):
+            for somebody_asks in (False, True):
+                with self.subTest(first.__name__, power=power[:14], second=second, ask=somebody_asks):
+                    lab = self.lab(config(power=power), standalone=True)
+                    lab.stops_slowly(75)
+                    if first is answer_lost:
+                        lab.world.faults.add('pve POST /nodes/titan/status', 'lose_reply')
+                    first(lab)
+                    lab.world.faults.add('pve POST /nodes/titan/status', times=None, **second)
+                    lab.run(66)
+                    self.assertEqual((lab.phase, lab.op.step), (Phase.POWERING_OFF, 'asking'))
+                    self.assertGreater(lab.op.intents['ask-off'], lab.op.intents['power-off'],
+                                       'there was a second request')
+                    if somebody_asks:
+                        lab.demand()
+                    # Where nothing shows that it is off, it may be switched on without a word about that.
+                    if not (somebody_asks and power == WOL):
+                        lab.until(Phase.ASLEEP)
+                    self.assertEqual(lab.events('external-off') + lab.events('drain-cancelled')
+                                     + lab.events('drain-failed'), [])
+                    self.assertEqual(self.asked(lab, 'guest.start'), [])
+                    if somebody_asks:
+                        lab.until(Phase.AWAKE)
+                        self.assertEqual(lab.boots(), 2)
+
+    def test_nobody_switches_on_a_host_that_may_still_be_going_down(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.POWERING_OFF)
+        lab.world.bmc.reachable = False
+        asked = lab.op.intents['power-off']
+        lab.world.advance(1)
+        lab.demand()
+        lab.until(Phase.WAKING, 6 * MINUTE)
+        self.assertGreaterEqual(lab.world.now - asked, 240)
+
+    def test_the_ten_minutes_begin_with_the_request_that_arrived(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=9)
+        lab.stops_slowly(100)
+        lab.until(Phase.POWERING_OFF)
+        lab.until(Phase.ASLEEP)
+        self.assertGreater(self.asked(lab, 'host.shutdown')[0].at - lab.events('guest-stopped')[1].at, 520)
+        self.assertEqual(lab.events('power-off-lost'), [])
+
+    def test_a_request_that_never_left_is_no_shutdown(self) -> None:
+        """Silence afterwards is not Off, where nothing but silence can be seen."""
+        lab = self.lab(config(power=f'{WOL}\npresumed_off_after = "1m"'), standalone=True)
+        lab.world.faults.add('pve POST /nodes/titan/status', 'refuse', times=None)
+        lab.until(Phase.POWERING_OFF)
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.op.step, 'not-sent')
+        lab.world.host.unplugged = True
+        lab.until(Phase.UNKNOWN, 10 * MINUTE)
+        self.assertEqual(lab.events('asleep'), [])
+
+    def test_the_request_is_repeated_only_after_a_look_at_guests_and_faults(self) -> None:
+        def unreadable(lab: Lab) -> None:
+            lab.world.faults.add('pve GET */lxc/4101/status/current', 'garbage', times=None)
+
+        def odd(lab: Lab) -> None:
+            lab.part.found = [Blocker(Kind.FAULT, 'odd', 'Something is odd.')]
+        for trouble in (unreadable, odd):
+            with self.subTest(trouble.__name__):
+                lab = self.lab()
+                lab.world.faults.add('pve POST /nodes/titan/status', 'drop')
+                lab.until(Phase.POWERING_OFF)
+                trouble(lab)
+                lab.run(4 * MINUTE)
+                self.assertEqual((lab.phase, self.asked(lab, 'host.shutdown')), (Phase.POWERING_OFF, []))
+
+    def test_a_lost_request_is_given_up_after_ten_minutes_and_not_before(self) -> None:
+        for effect in ('drop', 'refuse'):
+            with self.subTest(effect):
+                lab = self.lab()
+                lab.world.faults.add('pve POST /nodes/titan/status', effect, times=None)
+                lab.until(Phase.POWERING_OFF)
+                since = lab.op.intents['power-off']
+                lab.run(HOUR, lambda lab=lab: lab.phase is not Phase.POWERING_OFF)
+                self.assertTrue(600 <= lab.world.now - since < 620, lab.world.now - since)
+                self.assertEqual((len(lab.events('power-off-lost')), len(lab.events('drain-failed'))), (1, 1))
+                self.assertEqual(lab.events('power-off-slow'), [], 'one alert is enough')
+                lab.until(Phase.AWAKE)
+                lab.settled()
+
+    def test_nothing_is_sent_once_somebody_waits_even_if_the_request_was_lost(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop')
+        lab.until(Phase.POWERING_OFF)
+        lab.world.advance(1)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertEqual((self.asked(lab, 'host.shutdown'), lab.boots()), ([], 1))
+        lab.settled()
+
+    def test_a_request_that_certainly_never_left_can_still_be_cancelled(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST /nodes/titan/status', 'refuse', times=None)
+        lab.until(Phase.POWERING_OFF)
+        lab.demand()
+        lab.until(Phase.AWAKE, 5 * MINUTE)
+        lab.settled()
+
+    def test_a_boot_that_began_after_the_request_settles_it(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.POWERING_OFF)
+        lab.world.host.after_mains = 'on'
+        lab.world.cut_mains()
+        lab.world.advance(1)
+        lab.world.restore_mains()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertEqual((self.asked(lab, 'host.on'), lab.boots()), ([], 2))
+
+    def test_the_boot_ids_decide_over_the_times(self) -> None:
+        """The clock of the controller jumps, so the same boot seems to have begun later."""
+        for ssh in (True, False):
+            with self.subTest(ssh=ssh):
+                lab = self.lab(ssh=ssh)
+                lab.until(Phase.DRAINING)
+                op = lab.op
+                self.assertEqual(bool(op.boot_id), ssh)
+                view = lab.engine._pve.view()
+                later = type(view)(**{**vars(view), 'booted_at': view.booted_at + 100})
+                self.assertEqual(lab.engine._is_later_boot(op, later), not ssh)
+                nearly = type(view)(**{**vars(view), 'booted_at': view.booted_at + 29})
+                self.assertFalse(lab.engine._is_later_boot(op, nearly))
+                lab.world.machines['titan'].reboot()
+                self.assertTrue(lab.engine._is_later_boot(op, later))
+
+    def test_a_boot_id_that_cannot_be_read_does_not_stop_a_sleep(self) -> None:
+        lab = self.lab(ssh=True)
+        lab.world.machines['titan'].refuses_login = True
+        lab.until(Phase.ASLEEP)
+
+
+class Waking(EngineTest):
+    def test_the_old_boot_that_still_answers_is_not_a_host_that_woke_up(self) -> None:
+        """The request to shut down was lost and so was the network: silence looked like Off."""
+        lab = self.lab(config(power=WOL), standalone=True)
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+        lab.until(Phase.POWERING_OFF)
+        asked = lab.op.intents['power-off']
+        lab.world.host.unplugged = True
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.run(10)
+        lab.world.host.unplugged = False
+        lab.until(Phase.AWAKE)
+        self.assertGreaterEqual(lab.world.now - asked, 600)
+        self.assertEqual(lab.boots(), 1)
+        lab.settled()
+
+    def test_nothing_wakes_the_host_but_a_demand(self) -> None:
+        lab = self.asleep(config(check='5m', sleep=SLOWLY))
+        lab.tx(lambda tx: holds.pause(tx, 'me'))
+        lab.run(DAY_S)
+        self.assertEqual((self.asked(lab, 'host.on'), lab.phase), ([], Phase.ASLEEP))
+
+    def test_power_on_is_repeated_until_the_host_has_power_and_not_after(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.ignores = ('on',)
+        lab.demand()
+        lab.run(2 * MINUTE)
+        self.assertTrue(3 <= lab.controller.life.effects.count('run ipmitool') <= 5)
+        lab.world.bmc.ignores = ()
+        lab.until(Phase.AWAKE)
+        self.assertEqual(len(self.asked(lab, 'host.on')), 1)
+
+    def test_guests_that_do_not_start_by_themselves_wait_for_the_autostart(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4001].onboot = False
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        started = self.asked(lab, 'guest.start')
+        self.assertEqual([entry.subject for entry in started], ['guest:4001'])
+        self.assertGreaterEqual(started[0].at - lab.world.host.booted_at, 180)
+
+    def test_ready_means_a_member_of_a_working_cluster(self) -> None:
+        lab = self.asleep()
+        lab.world.host.join_s = 200.0
+        asked = lab.demand()
+        lab.run(20 * MINUTE, lambda: lab.world.host.api_up)
+        lab.run(MINUTE)
+        self.assertEqual((lab.phase, lab.engine.snapshot.ready), (Phase.WAKING, False))
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'waiting')
+        lab.until(Phase.AWAKE)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
+
+    def test_on_but_alone_is_said_and_ends_when_it_joins(self) -> None:
+        lab = self.asleep()
+        lab.world.host.join_s = 2 * HOUR
+        lab.tx(lambda tx: holds.pause(tx, 'me', ttl_s=DAY_S))
+        lab.demand()
+        lab.run(90 * MINUTE)
+        self.assertEqual((lab.phase, lab.engine.snapshot.ready), (Phase.AWAKE, False))
+        self.assertEqual((len(lab.events('not-joined')), len(lab.events('wake-failed'))), (1, 1))
+        lab.run(50 * MINUTE)
+        self.assertEqual(lab.engine.snapshot.ready, True)
+        self.assertIn('not-joined', [event.detail.get('key') for event in lab.events('fault-cleared')])
+        lab.settled()
+
+    def test_a_wake_that_fails_is_tried_again_for_as_long_as_somebody_waits(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.reachable = False
+        lab.world.guests[4001].onboot = False
+        asked = lab.demand()
+        lab.run(20 * MINUTE)
+        self.assertEqual(lab.phase, Phase.WAKING)
+        self.assertEqual((len(lab.events('wake-failed')) >= 1, bool(lab.events('wake-retry'))), (True, True))
+        note = lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).note
+        self.assertIn('the BMC did not open an IPMI session', note)
+        lab.run(3 * HOUR)
+        self.assertIn(lab.phase, (Phase.UNKNOWN, Phase.ASLEEP))
+        self.assertIn('the BMC did not open', lab.engine.snapshot.last_failure)
+        self.assertEqual(len(lab.events('demand-expired')), 1)
+        lab.world.bmc.reachable = True
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.boots(), 1, 'nobody asks any more')
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()       # with the guest that ran before the drain
+
+    def test_after_failed_attempts_the_status_says_everything_once(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.ignores = ('on',)
+        lab.demand()
+        self.assertTrue(lab.run(HOUR, lambda: len(lab.events('wake-failed')) == 2))
+        self.assertEqual(lab.engine.snapshot.step, 'The last attempt to wake titan failed: titan did not '
+                                                   'switch on. hostnap tries again soon.')
+
+    def test_the_pauses_between_attempts_grow(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.reachable = False
+        lab.tx(lambda tx: holds.demand(tx, 'cli', 'a test', explicit=True, ttl_s=4 * HOUR))
+        lab.run(3 * HOUR, lambda: len(lab.events('wake-retry')) == 5)
+        pauses = [round((again.at - failed.at) / 60) for failed, again
+                  in zip(lab.events('wake-failed'), lab.events('wake-retry'), strict=True)]
+        self.assertEqual(pauses, [1, 5, 15, 30, 30])
+
+    def test_after_an_attempt_to_wake_it_silence_no_longer_means_off(self) -> None:
+        lab = self.asleep(config(power=WOL), standalone=True)
+        lab.world.host.mac = '00:00:5E:00:53:99'    # the card no longer listens
+        asked = lab.demand()
+        lab.run(10)
+        lab.tx(lambda tx: holds.withdraw(tx, asked.demand.id))
+        lab.run(20 * MINUTE, lambda: lab.phase is not Phase.WAKING)
+        self.assertEqual(lab.phase, Phase.UNKNOWN, 'it may have been switched on after all')
+
+    def test_a_wake_whose_time_ran_out_while_hostnap_was_away_gets_it_again(self) -> None:
+        lab = self.asleep()
+        lab.tx(lambda tx: tx.save_operation(replace(
+            tx.operation(), phase=Phase.WAKING, step='power-on', cause='cli', started=tx.now, attempts=1,
+            deadline=tx.now + 10 * MINUTE)))
+        lab.demand()                # and hostnap stopped before it could switch the host on
+        lab.restart()
+        lab.world.controller_runs = False
+        lab.world.advance(25 * MINUTE)
+        lab.until(Phase.AWAKE, 3 * MINUTE)
+        self.assertEqual(lab.events('wake-failed'), [])
+
+    def test_a_person_who_asks_again_does_not_wait_for_the_next_attempt(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.reachable = False
+        lab.demand()
+        lab.run(HOUR, lambda: len(lab.events('wake-failed')) == 2)
+        lab.world.bmc.reachable = True
+        lab.run(20)
+        self.assertEqual(lab.op.step, 'backoff')
+        lab.demand()
+        lab.run(20)
+        self.assertEqual(lab.op.step, 'power-on')
+
+    def test_a_refused_login_is_not_repeated_every_half_minute(self) -> None:
+        lab = self.asleep()
+        panel, tries = lab.process.panel, []
+
+        def refuse() -> None:
+            from hostnap.model import Unavailable
+            tries.append(lab.world.now)
+            raise Unavailable('The BMC refused the password.', sent=False, code='login_refused')
+        panel.turn_on = refuse  # type: ignore[method-assign]
+        lab.demand()
+        lab.run(9 * MINUTE)
+        self.assertEqual(len(tries), 2)
+
+    def test_a_sleep_goes_on_if_its_time_ran_out_while_hostnap_was_away(self) -> None:
+        """What was measured before has to be measured again, and that is no failure of the host."""
+        lab = self.lab()
+        lab.until(Phase.DRAINING)
+        lab.run(5 * MINUTE, lambda: not lab.world.guests[4001].running)
+        lab.restart()
+        lab.world.advance(20 * MINUTE)
+        lab.until(Phase.ASLEEP, 5 * MINUTE)
+        self.assertEqual(lab.events('drain-failed') + lab.events('drain-cancelled'), [])
+        self.assertEqual(self.asked(lab, 'guest.start'), [])
+
+    def test_a_request_that_the_end_of_hostnap_cut_off_is_no_failure_of_the_host(self) -> None:
+        calm = self.lab()
+        calm.until(Phase.POWERING_OFF)
+        effects = calm.controller.life.effects
+        request = next(number for number, name in enumerate(effects, 1) if name.endswith('/titan/status'))
+        for wanted, away_s in ((True, 30.0), (False, 30 * MINUTE)):
+            with self.subTest(wanted=wanted):
+                lab = self.lab(outages=[Outage(Cut(request, When.BEFORE), down_s=away_s)])
+                if wanted:
+                    lab.until(Phase.POWERING_OFF)
+                    lab.world.advance(1)
+                    lab.demand()
+                self.assertTrue(lab.run(HOUR, lambda lab=lab: lab.events('power-off-lost')))
+                lab.until(Phase.AWAKE, 5 * MINUTE)
+                lab.settled()
+                self.assertEqual(len(lab.events('power-off-lost')), 1)
+                self.assertEqual(lab.events('drain-failed') + lab.events('power-off-slow'), [])
+                lab.until(Phase.ASLEEP)
+
+    def test_a_host_that_went_off_while_hostnap_was_away_was_not_slow(self) -> None:
+        for power, away_s, within_s in ((IPMI, 20 * MINUTE, 2 * MINUTE), (WOL, 5, 4 * MINUTE)):
+            with self.subTest(power):
+                lab = self.lab(config(power=power), standalone=True)
+                lab.until(Phase.POWERING_OFF)
+                lab.run(2 * MINUTE if power is WOL else 0)      # its silence has to be observed once more
+                lab.restart()
+                lab.world.advance(away_s)
+                lab.until(Phase.ASLEEP, within_s)
+                self.assertEqual(lab.events('power-off-slow'), [])
+
+    def test_waits_end_even_if_every_look_takes_longer_than_a_sample_counts(self) -> None:
+        lab = self.asleep()
+        lab.world.host.hangs_in_post = True
+        view, step_s = lab.engine._observe, lab.engine._sleep.sample_max_age_s + 20
+
+        def slow(op: Any) -> Any:
+            lab.world.advance(step_s)
+            return view(op)
+        lab.engine._observe = slow      # type: ignore[method-assign]
+        lab.demand()
+        self.assertTrue(lab.run(HOUR, lambda: lab.events('wake-failed')))
+
+    def test_the_host_has_its_time_from_the_request_that_reached_it(self) -> None:
+        """Without an instrument three more minutes of silence have to pass until it counts as off."""
+        lab = self.lab(config(power=WOL), standalone=True)
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=2)
+        lab.until(Phase.POWERING_OFF)
+        lab.until(Phase.ASLEEP, 8 * MINUTE)
+        self.assertEqual(lab.events('power-off-slow'), [])
+
+    def test_guests_get_their_time_again_if_it_ran_out_while_hostnap_was_away(self) -> None:
+        """The process ended before it could start one of them, so nobody may say that it did not start."""
+        lab = self.lab()
+        lab.until(Phase.DRAINING)
+        lab.run(5 * MINUTE, lambda: not lab.world.guests[4001].running)
+        lab.world.advance(1)
+        lab.demand()
+        lab.until(Phase.RESTORING)
+        lab.restart()
+        lab.world.advance(20 * MINUTE)
+        lab.until(Phase.AWAKE, 5 * MINUTE)
+        lab.settled()
+        self.assertEqual(lab.events('guest-start-failed'), [])
+
+    def test_somebody_else_switches_the_host_on_or_off(self) -> None:
+        lab = self.asleep()
+        lab.world.power_on(Actor.OUTSIDER, 'button')
+        lab.until(Phase.AWAKE, 3 * MINUTE)
+        self.assertEqual((lab.op.cause, len(lab.events('external-on'))), ('external', 1))
+        lab.run(5 * MINUTE)
+        lab.settled()
+        lab.world.request_shutdown(Actor.OUTSIDER, 'button')
+        lab.until(Phase.ASLEEP, 5 * MINUTE)
+        self.assertEqual((len(lab.events('external-off')), len(lab.events('asleep'))), (1, 1))
+        lab.run(HOUR)
+        self.assertEqual(self.asked(lab, 'host.on'), [])
+
+    def test_guests_that_hostnap_stopped_come_back_when_somebody_else_switches_the_host_on(self) -> None:
+        """Also the one that Proxmox does not start by itself."""
+        lab = self.lab()
+        lab.world.guests[4001].onboot = False
+        lab.until(Phase.ASLEEP)
+        lab.world.power_on(Actor.OUTSIDER, 'button')
+        lab.run(5 * MINUTE)
+        lab.settled()
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.start')], ['guest:4001'])
+
+    def test_a_failed_sleep_is_not_called_a_failed_wake_when_the_power_goes_afterwards(self) -> None:
+        for power, phase in ((IPMI, Phase.ASLEEP), (WOL, Phase.UNKNOWN)):
+            with self.subTest(phase):
+                lab = self.lab(config(power=power), standalone=True)
+                lab.world.host.after_mains = 'off'
+                lab.world.guests[4001].ignores_shutdown = True
+                lab.until(Phase.RESTORING)
+                self.assertNotEqual(lab.engine.snapshot.last_failure, '')
+                lab.world.cut_mains()
+                lab.world.restore_mains()
+                lab.until(phase)
+                self.assertEqual(lab.engine.snapshot.last_failure, '')
+                self.assertNotIn('failed', lab.engine.snapshot.step)
+
+    def test_one_odd_reading_is_not_a_machine_that_runs(self) -> None:
+        lab = self.asleep()
+        lab.world.bmc.says = 'on'
+        lab.run(60, lambda: lab.engine._on_since is not None)
+        lab.world.bmc.says = ''
+        lab.run(5 * MINUTE)
+        self.assertEqual((lab.phase, lab.events('external-on')), (Phase.ASLEEP, []))
+
+    def test_a_host_without_a_power_sensor_that_loses_its_mains_can_be_woken(self) -> None:
+        lab = self.lab(config(power=WOL), standalone=True)
+        lab.world.host.after_mains = 'off'
+        lab.run(MINUTE)
+        lab.world.cut_mains()
+        lab.world.restore_mains()
+        lab.until(Phase.UNKNOWN, 10 * MINUTE)
+        lab.demand()
+        lab.run(20)
+        self.assertEqual(lab.world.host.state, HostState.POST, 'nobody has to wait for the slow pace')
+        lab.until(Phase.AWAKE)
+        lab.run(MINUTE)     # Proxmox starts the guests
+        lab.settled()
+
+    def test_silence_after_the_shutdown_counts_as_off_where_nothing_can_be_read(self) -> None:
+        for effect in (None, 'lose_reply'):
+            with self.subTest(effect):
+                lab = self.lab(config(power=WOL), standalone=True)
+                if effect:
+                    lab.world.faults.add('pve POST /nodes/titan/status', effect)
+                lab.until(Phase.ASLEEP)
+                self.assertTrue(lab.events('asleep')[0].detail['presumed'])
+                lab.demand()
+                lab.until(Phase.AWAKE)
+                lab.settled()
+
+
+class Schedules(EngineTest):
+    EVENING = '[[host.wake.schedule]]\nname = "evening"\nat = "09:00"\n'
+
+    def test_a_scheduled_wake_comes_on_time_and_once(self) -> None:
+        lab = self.asleep(config(wake=self.EVENING))
+        lab.run(5 * HOUR)
+        wakes = lab.events('wake-started')
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0].detail['source'], 'schedule:evening')
+        self.assertLess(wakes[0].at % 3600, 10)
+        self.assertEqual(lab.phase, Phase.ASLEEP)
+
+    def test_until_keeps_the_host_on_to_the_end(self) -> None:
+        lab = self.asleep(config(wake=self.EVENING + 'until = "13:00"'))
+        lab.run(5.9 * HOUR - lab.world.now + 1772434800)
+        self.assertEqual((lab.phase, lab.boots()), (Phase.AWAKE, 2))
+        lab.until(Phase.ASLEEP, HOUR)
+
+    def test_a_wake_that_was_missed_is_caught_up_or_reported(self) -> None:
+        for down_s, woken, missed in ((3 * HOUR, 1, 0), (5 * HOUR, 0, 1)):
+            with self.subTest(down_s=down_s):
+                lab = self.asleep(config(wake=self.EVENING))
+                lab.restart()
+                lab.world.controller_runs = False
+                lab.world.advance(down_s)
+                lab.run(MINUTE)
+                self.assertEqual((len(lab.events('wake-started')), len(lab.events('schedule-missed'))),
+                                 (woken, missed))
+
+    def test_without_a_trusted_clock_schedules_wait_and_demands_do_not(self) -> None:
+        lab = self.asleep(config(wake=self.EVENING))
+        lab.clock.in_sync = False
+        lab.run(3 * HOUR)
+        self.assertEqual((lab.phase, len(lab.events('clock-unsynchronised'))), (Phase.ASLEEP, 1))
+        lab.demand()
+        lab.until(Phase.AWAKE)
+
+    def test_the_owner_is_told_when_set_times_wait_for_the_clock_for_an_hour(self) -> None:
+        """Without it, a controller that lost its time source made no backup for days and said nothing."""
+        lab = self.asleep(config(wake=self.EVENING))
+        lab.clock.in_sync = False
+        lab.run(HOUR - 2 * MINUTE)
+        self.assertEqual(lab.events('clock-waits'), [])
+        lab.run(4 * MINUTE)
+        [told] = lab.events('clock-waits')
+        self.assertIn('has not been synchronised for 60 minutes', told.text)
+        lab.run(3 * HOUR)
+        self.assertEqual(len(lab.events('clock-waits')), 1)
+        lab.clock.in_sync = True
+        lab.run(2 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-cleared')], ['clock-waits'])
+
+    def test_a_clock_that_nothing_waits_for_is_not_reported(self) -> None:
+        lab = self.asleep()
+        lab.clock.in_sync = False
+        lab.run(3 * HOUR)
+        self.assertEqual(lab.events('clock-waits') + lab.events('clock-unsynchronised'), [])
+
+    def test_a_large_jump_of_the_clock_neither_ends_a_wait_nor_begins_a_sleep(self) -> None:
+        for phase in (Phase.AWAKE, Phase.POWERING_OFF, Phase.WAKING):
+            for jump_s in (180 * DAY_S, -180 * DAY_S):
+                with self.subTest(phase, jump_s=jump_s):
+                    lab = self.lab()
+                    if phase is Phase.WAKING:
+                        lab.until(Phase.ASLEEP)
+                        lab.demand()
+                    elif phase is Phase.AWAKE:
+                        lab.run(IDLE_S / 2)
+                    lab.until(phase)
+                    lab.clock.jump(jump_s)
+                    if phase is Phase.AWAKE:
+                        lab.run(IDLE_S / 2 - 65)
+                        self.assertEqual(lab.phase, Phase.AWAKE)
+                    lab.until(Phase.AWAKE if phase is Phase.WAKING else Phase.ASLEEP)
+                    self.assertEqual(lab.events('power-off-lost') + lab.events('wake-failed'), [])
+
+
+class Reasons(EngineTest):
+    def test_a_fault_is_waited_out_reported_and_not_waited_for_again(self) -> None:
+        lab = self.lab()
+        lab.part.found = [Blocker(Kind.FAULT, 'odd', 'Something is odd.')]
+        lab.run(HOUR - MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'odd'}))
+        self.assertAlmostEqual(lab.engine.snapshot.sleeps_at,
+                               lab.events()[0].at + HOUR + IDLE_S, delta=120)
+        lab.until(Phase.ASLEEP, 15 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')], ['odd'])
+        lab.run(5 * HOUR)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.until(Phase.ASLEEP, 40 * MINUTE)
+        self.assertEqual(len(lab.events('fault-tolerated')), 1)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.part.found = []
+        lab.run(15 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-cleared')], ['odd'])
+
+    def test_a_failure_in_one_or_two_looks_only_delays_the_sleep(self) -> None:
+        """Otherwise a read that fails now and then would keep an unused host on for ever."""
+        def odd(lab: Lab) -> None:
+            lab.part.found = [Blocker(Kind.FAULT, 'odd', 'Something is odd.')]
+
+        def silent(lab: Lab) -> None:
+            lab.world.faults.add('pve GET *', 'refuse', times=None)
+
+        for name, fail in (('a fault', odd), ('no answer of the host', silent)):
+            for looks, delayed in ((1, False), (2, False), (3, True)):
+                with self.subTest(name, looks=looks):
+                    lab = self.lab()
+                    lab.run(200)
+                    fail(lab)
+                    lab.run(looks * MINUTE - 5)
+                    self.assertIs(lab.phase, Phase.AWAKE)
+                    lab.part.found = []
+                    lab.world.faults.clear()
+                    since = lab.world.now
+                    lab.until(Phase.DRAINING, 15 * MINUTE)
+                    self.assertEqual(lab.world.now - since >= IDLE_S, delayed, lab.world.now - since)
+
+    def test_no_sleep_begins_in_a_look_that_finds_a_failure(self) -> None:
+        lab = self.lab()
+        lab.run(200)
+        lab.part.on_blockers = lambda: setattr(lab.part, 'found', [] if lab.part.found else [
+            Blocker(Kind.FAULT, 'odd', 'Something is odd.')])
+        lab.until(Phase.DRAINING, 5 * MINUTE)
+        self.assertEqual(lab.keys(), set())
+
+    def test_damaged_details_neither_stop_the_engine_nor_keep_the_host_off(self) -> None:
+        lab = self.asleep()
+        lab.tx(lambda tx: tx.fault_seen('odd', 'Something is odd.'))
+        lab.tx(lambda tx: tx.event('guest-start-failed', 'It did not start.', {'guest': 4001}))
+        lab.tx(lambda tx: tx.event('wake-started', 'Somebody woke it.', {'early': True}))
+        lab.tx(lambda tx: [tx.execute(f"UPDATE {table} SET detail = '{{'") for table in ('faults', 'events')])
+        lab.restart()
+        lab.run(5)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertEqual(lab.events('tick-failed'), [])
+        self.assertEqual(lab.tx(lambda tx: report(tx, 0)).used_early, 1, 'the one with its details')
+
+    def test_a_fault_that_shows_only_while_the_host_is_awake_stays_tolerated(self) -> None:
+        lab = self.lab()
+
+        def look() -> None:
+            seen = lab.op.phase is Phase.AWAKE
+            lab.part.found = [Blocker(Kind.FAULT, 'odd', 'Something is odd.')] if seen else []
+        lab.part.on_blockers = look
+        lab.until(Phase.ASLEEP, HOUR + 15 * MINUTE)
+        lab.run(5 * HOUR)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.until(Phase.ASLEEP, 40 * MINUTE)
+        self.assertEqual((len(lab.events('fault-tolerated')), lab.events('fault-cleared')), (1, []))
+
+    def test_several_faults_are_waited_out_together(self) -> None:
+        lab = self.lab()
+        lab.part.found = [Blocker(Kind.FAULT, f'odd:{number}', f'Odd {number}.') for number in range(5)]
+        lab.until(Phase.ASLEEP, HOUR + 15 * MINUTE)
+        self.assertEqual(len(lab.events('fault-tolerated')), 5)
+
+    def test_a_broken_part_is_a_fault_and_the_others_still_speak(self) -> None:
+        lab = self.lab()
+
+        def crash() -> None:
+            raise KeyError('secret-value')
+        lab.part.on_blockers = crash
+        lab.world.person_arrives(4001)
+        lab.run(3 * MINUTE)
+        self.assertEqual(lab.keys(), {'part:busy', 'traffic:4001'})
+        reasons = ' '.join(one.text for one in lab.engine.snapshot.reasons)
+        self.assertIn('KeyError at test_engine.py', reasons)
+        self.assertNotIn('secret-value', reasons + lab.story())
+        lab.world.person_leaves(4001)
+        lab.until(Phase.ASLEEP, HOUR + 15 * MINUTE)
+
+    def test_a_failing_step_is_reported_once_and_stops_nothing(self) -> None:
+        lab = self.lab()
+
+        def crash() -> bool:
+            raise RuntimeError
+        lab.part.on_step = crash
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(len(lab.events('tick-failed')), 1)
+
+    def test_a_tick_never_raises_and_is_reported_once(self) -> None:
+        lab = self.lab()
+        lab.run(MINUTE)
+        look = lab.engine._pve.view
+
+        def crash() -> None:
+            raise ZeroDivisionError
+        lab.engine._pve.view = crash    # type: ignore[assignment,method-assign]
+        lab.run(5 * MINUTE)
+        self.assertEqual(len(lab.events('tick-failed')), 1)
+        self.assertIn('ZeroDivisionError', lab.engine.snapshot.problem)
+        lab.engine._pve.view = look     # type: ignore[method-assign]
+        since = lab.world.now
+        lab.until(Phase.DRAINING)
+        self.assertGreaterEqual(lab.world.now - since, IDLE_S)
+
+    def test_a_locked_store_is_survived(self) -> None:
+        lab = self.lab()
+        lab.run(MINUTE)
+        begin = lab.store.tx
+
+        def busy() -> None:
+            raise StoreBusy('locked')
+        lab.store.tx = busy             # type: ignore[assignment,method-assign]
+        lab.run(MINUTE)
+        self.assertIn('locked', lab.engine.snapshot.problem)
+        lab.store.tx = begin            # type: ignore[method-assign]
+        lab.until(Phase.ASLEEP)
+
+    def test_a_disk_that_cannot_be_written_stops_sleeping_and_not_waking(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.DRAINING)
+        lab.store._db.execute('PRAGMA max_page_count = 1')
+
+        def full() -> None:
+            raise OSError('No space left on device')
+        lab.store._open_disk = full     # type: ignore[assignment,method-assign]
+        with self.assertRaises(StoreError):
+            lab.tx(lambda tx: [tx.event('demand', 'x' * 400) for _ in range(200)])
+        self.assertFalse(lab.store.durable)
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        lab.run(MINUTE)
+        self.assertIn('store', lab.keys())
+        steps = len(lab.part.steps)
+        lab.run(MINUTE)
+        self.assertEqual(len(lab.part.steps), steps, 'nothing may be started without a record')
+
+    def test_parts_step_only_while_the_host_is_awake(self) -> None:
+        lab = self.asleep()
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertEqual(set(lab.part.steps), {Phase.AWAKE})
+        lab.part.on_step = lambda: True
+        lab.run(70)
+        before = len(lab.part.steps)
+        lab.run(MINUTE)
+        self.assertGreaterEqual(len(lab.part.steps) - before, 10, 'a busy part gets the fast pace')
+
+    def test_awake_without_use_is_an_alert_whatever_the_reasons_are(self) -> None:
+        lab = self.lab(config(check='5m', sleep=SLOWLY))
+
+        def alternate() -> None:
+            minute = int(lab.world.now // 300) % 2
+            lab.part.found = [Blocker(Kind.JOB if minute else Kind.UNSAFE, f'odd:{minute}', 'Odd.')]
+        lab.part.on_blockers = alternate
+        lab.run(3.9 * HOUR)
+        self.assertEqual(lab.events('awake-long'), [])
+        lab.run(12 * HOUR)
+        self.assertEqual(len(lab.events('awake-long')), 1)
+        lab.part.on_blockers = lambda: None
+        lab.part.found = []
+        lab.until(Phase.ASLEEP)
+        lab.run(2 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-cleared')], ['awake-long'])
+
+    def test_a_host_that_may_be_off_is_not_said_to_be_on(self) -> None:
+        """Nothing measures its power, and a person has switched it off."""
+        lab = self.lab(config(power=WOL), standalone=True)
+        lab.world.request_shutdown(Actor.OUTSIDER, 'power button')
+        lab.until(Phase.UNKNOWN)
+        lab.run(6 * HOUR)
+        self.assertEqual((len(lab.events('power-unknown')), lab.events('awake-long')), (1, []))
+
+    def test_time_in_which_nobody_looked_is_not_time_without_use(self) -> None:
+        """The power of the whole site fails, and the controller may come back with an old clock."""
+        for clock_right in (True, False):
+            with self.subTest(clock_right=clock_right):
+                lab = self.lab(config(idle='30m'))
+                lab.run(5 * MINUTE)
+                lab.world.host.after_mains = 'on'
+                lab.world.cut_mains()
+                lab.restart()
+                lab.world.controller_runs = False
+                lab.world.advance(5 * HOUR)
+                lab.clock.reboot()
+                if not clock_right:
+                    lab.clock.in_sync = False
+                    lab.clock.jump(-5 * HOUR)
+                lab.world.restore_mains()
+                lab.run(6 * MINUTE)
+                if not clock_right:
+                    lab.clock.in_sync = True
+                    lab.clock.jump(5 * HOUR)
+                lab.until(Phase.ASLEEP, 45 * MINUTE)
+                self.assertEqual(lab.events('awake-long'), [])
+
+    def test_a_controller_that_starts_with_its_clock_ahead_does_not_end_a_lease(self) -> None:
+        """Until the clock was set, the lease seemed long over. The host then went to sleep under
+        the work that the lease stood for."""
+        lab = self.lab()
+        lab.run(MINUTE)
+        lab.tx(lambda tx: holds.acquire(tx, 'me', 'a long job', 6 * HOUR))
+        lab.run(MINUTE)
+        lab.restart()
+        lab.world.controller_runs = False
+        lab.world.advance(2 * MINUTE)
+        lab.clock.reboot()
+        lab.clock.in_sync = False
+        lab.clock.jump(14 * HOUR)
+        lab.world.controller_runs = True
+        lab.run(20 * MINUTE)
+        lab.clock.in_sync = True
+        lab.clock.jump(-14 * HOUR)
+        lab.run(20 * MINUTE)
+        self.assertEqual((lab.phase, lab.events('lease-expired'), self.asked(lab, 'guest.shutdown')),
+                         (Phase.AWAKE, [], []))
+        [lease] = lab.tx(holds.live_leases)
+        self.assertAlmostEqual(lease.expires - lab.clock.now(), 6 * HOUR - 43 * MINUTE, delta=MINUTE)
+
+    def test_a_clock_that_is_set_is_no_time_without_use(self) -> None:
+        lab = self.lab(config(idle='30m'))
+        lab.run(5 * MINUTE)
+        lab.clock.jump(180 * DAY_S)
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.events('awake-long'), [])
+        lab.world.advance(5 * HOUR)     # hostnap itself was held up
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.events('awake-long'), [])
+
+    def test_records_of_another_version_do_not_stop_the_engine(self) -> None:
+        for key, value in (('watch', {'awake-long': {'since': 1.0, 'told': ''}}), ('watch', 7),
+                           ('virtual_sleep', 1772434800.0), ('drain_failures', {'count': 1})):
+            with self.subTest(key, value=value):
+                lab = self.lab()
+                lab.run(MINUTE)
+                lab.tx(lambda tx, key=key, value=value: tx.put(key, value))
+                lab.until(Phase.ASLEEP, 15 * MINUTE)
+                self.assertEqual((lab.events('tick-failed'), lab.engine.snapshot.virtual_sleep), ([], None))
+
+    def test_a_person_who_uses_the_host_all_day_hears_nothing(self) -> None:
+        lab = self.lab(config(check='5m', sleep=SLOWLY))
+        lab.world.person_arrives(4001)
+        lab.run(DAY_S)
+        self.assertEqual([event.cause for event in lab.events() if event.severity == 'alert'], [])
+        self.assertEqual((lab.phase, self.asked(lab, 'guest.shutdown')), (Phase.AWAKE, []))
+
+    def test_a_lease_alone_is_an_alert_after_twelve_hours(self) -> None:
+        lab = self.lab(config(check='5m', sleep=SLOWLY))
+        lab.run(5)
+        lab.tx(lambda tx: holds.acquire(tx, 'me', 'a long job', DAY_S))
+        lab.run(11.9 * HOUR)
+        self.assertEqual(lab.events('hold-long'), [])
+        lab.run(6 * HOUR)
+        self.assertEqual(len(lab.events('hold-long')), 1)
+        self.assertIn('a long job', lab.events('hold-long')[0].text)
+
+    def test_the_guest_of_a_claim_is_no_use_of_its_own(self) -> None:
+        for claimed, told in ((4002, 1), (4001, 0)):
+            with self.subTest(claimed):
+                lab = self.lab(config(check='5m', sleep=SLOWLY))
+                lab.run(5)
+                lab.world.start_guest(lab.world.guests[4002], PERSON)
+                lab.part.found = [Blocker(Kind.IN_USE, 'claim:c-1', 'ann has card0: a long job',
+                                          {'guest': claimed})]
+                lab.run(13 * HOUR)
+                self.assertEqual(len(lab.events('hold-long')), told)
+
+    def test_unknown_power_of_a_sleeping_host_is_reported_once(self) -> None:
+        lab = self.asleep(config(check='5m', sleep=SLOWLY))
+        lab.world.bmc.reachable = False
+        lab.run(10 * HOUR)
+        alerts = [event for event in lab.events() if event.severity == 'alert']
+        self.assertEqual([event.cause for event in alerts], ['fault-tolerated'])
+        self.assertEqual(lab.phase, Phase.ASLEEP)
+
+
+class Snapshots(EngineTest):
+    def test_the_snapshot_says_what_happens_and_when(self) -> None:
+        lab = self.lab()
+        first = lab.start(lab.simulation.ports(), lab.controller.life).engine.snapshot
+        self.assertEqual((first.phase, first.busy), (Phase.UNKNOWN, True))
+        lab.run(3 * MINUTE)
+        seen = lab.engine.snapshot
+        self.assertEqual((seen.phase, seen.mode), (Phase.AWAKE, Mode.ARMED))
+        self.assertEqual((seen.ready, seen.busy), (True, False))
+        self.assertAlmostEqual(seen.sleeps_at - seen.at, IDLE_S - seen.idle_s, delta=1)
+        self.assertEqual({(one.vmid, one.name, one.status) for one in seen.guests},
+                         {(4001, 'media', 'running'), (4002, 'desktop', 'stopped'), (4101, 'nas', 'running')})
+        lab.until(Phase.DRAINING)
+        lab.run(5)
+        self.assertEqual(lab.engine.snapshot.step, 'Waiting for media (4001) to shut down.')
+        self.assertTrue(lab.engine.snapshot.busy)
+        lab.until(Phase.ASLEEP)
+        self.assertEqual((lab.engine.snapshot.sleeps_today, lab.engine.snapshot.last_asleep is not None),
+                         (1, True))
+
+    def test_every_step_has_words(self) -> None:
+        lab = self.lab()
+        said = set()
+        lab.part.on_blockers = lambda: said.add((lab.phase, lab.engine.snapshot.step))
+        lab.world.guests[4001].onboot = False
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertGreaterEqual({phase for phase, _ in said}, set(Phase) - {Phase.UNKNOWN, Phase.RESTORING})
+        self.assertTrue(all(words.endswith('.') or phase is Phase.UNKNOWN for phase, words in said), said)
+
+    def test_it_knows_when_a_look_last_succeeded(self) -> None:
+        lab = self.lab()
+        first = lab.start(lab.simulation.ports(), lab.controller.life).engine
+        self.assertIsNone(first.snapshot.looked_at)
+        lab.run(MINUTE)
+        good = lab.engine.snapshot
+        self.assertAlmostEqual(good.looked_at, good.at, delta=5)
+        lab.engine._pve.view = lambda: 1 / 0    # type: ignore[assignment,method-assign,return-value]
+        lab.run(10 * MINUTE)
+        self.assertEqual(lab.engine.snapshot.looked_at, good.looked_at)
+        self.assertGreater(lab.engine.snapshot.at, good.at + 9 * MINUTE)
+
+    def test_a_nudge_ends_the_pause(self) -> None:
+        lab = self.lab()
+        lab.run(5)
+        lab.engine.nudge()
+        lab.engine.wait(60)     # returns at once, or this test would take a minute
+
+
+class SleepNow(EngineTest):
+    def test_it_skips_the_idle_time_and_nothing_else(self) -> None:
+        lab = self.lab()
+        lab.run(2 * MINUTE)
+        lab.engine.sleep_now('me')
+        lab.until(Phase.ASLEEP, 4 * MINUTE)
+        self.assertEqual(lab.engine.snapshot.sleep_request.state, 'done')
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.run(2 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE, 'acted on once')
+
+    def test_use_refuses_it_for_good(self) -> None:
+        lab = self.lab()
+        lab.world.person_arrives(4001)
+        lab.run(2 * MINUTE)
+        lab.engine.sleep_now('me')
+        lab.run(MINUTE)
+        request = lab.engine.snapshot.sleep_request
+        self.assertEqual((request.state, 'media' in request.note), ('refused', True))
+        lab.world.person_leaves(4001)
+        lab.run(3 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+
+    def test_danger_refuses_it_for_good(self) -> None:
+        lab = self.lab()
+        lab.run(2 * MINUTE)
+        lab.part.found = [Blocker(Kind.UNSAFE, 'odd', 'Something is not safe.')]
+        lab.engine.sleep_now('me')
+        lab.run(MINUTE)
+        request = lab.engine.snapshot.sleep_request
+        self.assertEqual((request.state, request.note), ('refused', 'Something is not safe.'))
+        lab.part.found = []
+        lab.run(3 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE, 'it does not come true once the danger is over')
+
+    def test_a_job_makes_it_wait_and_then_expire(self) -> None:
+        lab = self.lab()
+        lab.run(2 * MINUTE)
+        lab.part.found = [Blocker(Kind.JOB, 'job', 'A job runs.')]
+        lab.engine.sleep_now('me')
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.engine.snapshot.sleep_request.state, 'waiting')
+        lab.run(15 * MINUTE)
+        self.assertEqual(lab.engine.snapshot.sleep_request.state, 'expired')
+
+    def test_a_cancelled_drain_ends_it(self) -> None:
+        lab = self.lab()
+        lab.run(2 * MINUTE)
+        lab.engine.sleep_now('me')
+        lab.until(Phase.DRAINING)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertEqual(lab.engine.snapshot.sleep_request.state, 'cancelled')
+
+    def test_it_needs_an_armed_hostnap_and_an_awake_host(self) -> None:
+        lab = self.lab(armed=False)
+        lab.run(MINUTE)
+        with self.assertRaisesRegex(Refused, 'only observes'):
+            lab.engine.sleep_now('me')
+        lab = self.asleep()
+        with self.assertRaisesRegex(Refused, 'not awake'):
+            lab.engine.sleep_now('me')
+
+
+class OutsideTheRules(EngineTest):
+    def test_the_host_state_is_asked_of_the_world_at_the_end(self) -> None:
+        """A whole day with a person in the evening and one night: nothing is broken, checked by the
+        invariants after every tick."""
+        lab = self.lab(config(check='2m', wake='[[host.wake.schedule]]\nname = "morning"\nat = "06:00"',
+                              sleep=SLOWLY))
+        lab.world.after(10 * HOUR, lambda: lab.demand(source='front:media'))
+        lab.world.after(10.2 * HOUR, lambda: lab.world.person_arrives(4001))
+        lab.world.after(13 * HOUR, lambda: lab.world.person_leaves(4001))
+        lab.run(DAY_S + 2 * HOUR)
+        self.assertEqual((lab.boots(), lab.world.host.state), (3, HostState.OFF))
+        self.assertEqual(lab.causes().count('asleep'), 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

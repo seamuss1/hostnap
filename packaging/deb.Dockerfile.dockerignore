@@ -1,0 +1,11 @@
+*
+!src
+!docs
+!examples
+!packaging
+!CHANGELOG.md
+!README.md
+!SECURITY.md
+!LICENSE
+**/__pycache__
+**/*.pyc

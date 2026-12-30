@@ -1,0 +1,6 @@
+[Unit]
+Description=Save the database
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/save-database

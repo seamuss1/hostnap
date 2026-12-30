@@ -1,0 +1,8 @@
+# What the search for secrets may find: the keys of simulated servers. They are made for the tests,
+# are public with this file, and open nothing.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Keys of the simulated servers"
+paths = ['''src/hostnap/sim/simulator\.pem$''', '''tests/tls/[a-z]+\.pem$''']

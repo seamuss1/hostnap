@@ -1,0 +1,140 @@
+# Questions and answers
+
+## How much does it save?
+
+Measure it: take the watts of your host when it has nothing to do, and the hours that
+`hostnap report` shows as asleep. Watts times hours, divided by 1000, are kilowatt hours. A machine that
+needs 100 watts and sleeps 16 hours a day saves 1.6 kWh a day.
+
+What stays: the controller, and the management controller of a server, which takes a few watts also
+while the server is off.
+
+## Why shut down and not suspend?
+
+A machine that is suspended to memory keeps its state and is back in seconds. On servers with many
+guests, passed-through cards and big disk arrays, waking from that often goes wrong, and then in the
+worst way: half awake. A shutdown and a start are the best tested things a computer can do. It costs one
+or two minutes, on big servers more.
+
+## Is it bad for the disks?
+
+Starting puts more strain on a disk than running. How much that matters depends on the disk, and nobody
+can promise you anything. If you worry, let the host sleep once a day and not five times: a longer
+`idle`, or a small `max_per_day`.
+
+## Can the controller be a guest of the host?
+
+No. It would switch itself off, and nobody could wake the host. `hostnap check` finds that out. A guest
+on another machine that stays on is fine.
+
+## Can it look after several hosts?
+
+Not in this version. One hostnap looks after one host.
+
+## Does it work with a cluster?
+
+Yes, if the others keep their majority (the **quorum**) without the host. With three machines, two are
+enough. With two machines, each needs the other, unless you add a
+[QDevice](https://pve.proxmox.com/wiki/Cluster_Manager), a small third voter that can run on the
+controller. `hostnap check` counts the votes, and hostnap never changes them.
+
+Guests under high availability cannot be on the host. HA would see a sleeping host as a failure.
+
+## What happens to guests that did not run before?
+
+They stay off. hostnap starts after a wake what ran before the sleep and has not started by itself, and
+nothing else.
+
+## Can hostnap ask a program of mine whether the host is busy?
+
+Yes. Write a program that prints `{"busy": true}` or `{"busy": false}` and ends with 0.
+
+It runs on the controller, so it does not see by itself what runs in a guest or on the host. It has to
+ask there. This one asks a guest over SSH whether `my-build` runs:
+
+```sh
+#!/bin/sh
+ssh -i /etc/hostnap/check-key -o BatchMode=yes -o ConnectTimeout=10 \
+    -o UserKnownHostsFile=/etc/hostnap/known_hosts -l ann 192.0.2.41 pgrep -x my-build > /dev/null
+case $? in
+    0) echo '{"busy": true}' ;;
+    1) echo '{"busy": false}' ;;
+    *) exit 1 ;;    # no answer is not the same as "not busy"
+esac
+```
+
+Make the key and fetch the identity of the guest [as for backups](backups.md#commands-and-services-over-ssh),
+but take a new key that can do nothing else. In `authorized_keys` of the guest, put this in front of it:
+
+```text
+restrict,command="pgrep -x my-build"
+```
+
+Run the program by hand while the build runs, and again when it does not. It must give both answers:
+
+```sh
+sudo -u hostnap /usr/local/lib/hostnap/build-is-running
+```
+
+Then add it to the configuration:
+
+```toml
+[[host.check]]
+name = "build"
+command = ["/usr/local/lib/hostnap/build-is-running"]
+kind = "job"
+```
+
+- It runs at every look, once a minute, as the user `hostnap`. It must only look and never change
+  anything.
+- With `kind = "in_use"` the idle time starts again afterwards. With `kind = "job"` the host only waits
+  until it is over.
+- If it fails or takes longer than 20 seconds, that counts as broken: it keeps the host on for an hour
+  at most.
+
+## Can I wake the host from my phone?
+
+Open a [wake front](wake-fronts.md) in the browser, or let an app send `POST /v1/wake` to the
+[HTTP interface](api.md). From outside your home, use a VPN to the controller. A Wake-on-LAN app can also
+use a front of the kind `wol`.
+
+## Can I let it wake at set times?
+
+Yes. With `until` the host also stays on to that time, used or not:
+
+```toml
+[controller]
+time_zone = "Europe/Berlin"
+
+[[host.wake.schedule]]
+name = "evening"
+days = ["mon", "tue", "wed", "thu", "fri"]
+at = "18:00"
+until = "22:30"
+```
+
+## What if I switch the host off or on myself?
+
+hostnap notices both. A host that you switched off stays off until somebody asks for it. A host that you
+switched on gets a full idle time before it may sleep again.
+
+## Does it slow anything down?
+
+Not on the host: nothing is installed there. hostnap asks the Proxmox API a few questions once a minute.
+Services behind a wake front go through the controller, which can be slower for big files.
+
+## Does it phone home?
+
+No. It talks to the machines in your configuration, to nobody else, and there is no telemetry. It does
+not look for updates either; watch the releases on GitHub.
+
+## Why is there no page with buttons?
+
+A page that can switch a server off has to be protected as well as the server. The status page only
+shows. What changes something goes through the command line or needs a token.
+
+## What does "hostnap" want with my cluster-wide read rights?
+
+It has to see the votes of the cluster, whether HA manages guests of the host, and which storages other
+machines use from it. You can leave `Datastore.Audit` out: hostnap works, but cannot say for every
+storage whether it goes dark.

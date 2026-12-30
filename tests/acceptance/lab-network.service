@@ -1,0 +1,14 @@
+[Unit]
+Description=The address of this machine in the lab
+DefaultDependencies=no
+Before=network.target network-online.target ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+PassEnvironment=LAB_ADDRESS
+ExecStart=/usr/sbin/ip address flush dev eth0
+ExecStart=/usr/sbin/ip address add ${LAB_ADDRESS}/24 broadcast + dev eth0
+
+[Install]
+WantedBy=multi-user.target

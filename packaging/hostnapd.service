@@ -1,0 +1,82 @@
+[Unit]
+Description=hostnap, which lets a Proxmox VE host sleep and wakes it
+Documentation=man:hostnapd(8) man:hostnap(1)
+# Installed and enabled, but idle until "hostnap setup" has written a configuration.
+ConditionPathExists=/etc/hostnap/hostnap.toml
+Wants=network-online.target
+After=network-online.target
+# However often it fails, it is started again: while the host sleeps, nobody else would wake it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/hostnapd
+User=hostnap
+Group=hostnap
+
+Restart=on-failure
+RestartSec=10
+# 2 is a refusal: a mistake in the configuration, a missing file, another hostnapd. Trying again at once
+# is of no use, so hostnapd-retry.timer does it every minute. OnFailure= would also set it after a stop
+# that ended badly, and "restart" because the timer is still busy with the try that has just failed.
+RestartPreventExitStatus=2
+ExecStopPost=+/bin/sh -c '[ "$EXIT_STATUS" != 2 ] || systemctl --no-block restart hostnapd-retry.timer'
+# The daemon answers every 10 seconds. It watches the engine itself, with a limit that fits the
+# configuration, so this only has to notice that the whole process hangs.
+WatchdogSec=60
+# A stop waits up to 45 seconds for the step that is under way. Its helpers, such as ssh, must be
+# able to finish it, so only the daemon itself is asked to stop.
+TimeoutStopSec=90
+KillMode=mixed
+# A core dump would contain the passwords.
+LimitCORE=0
+
+StateDirectory=hostnap
+StateDirectoryMode=0700
+RuntimeDirectory=hostnap
+RuntimeDirectoryMode=0755
+UMask=0077
+
+# --- rights ---
+# Ports below 1024 for wake fronts (80, 443, 9), and ping. Ping needs a right of its own in many
+# containers, and without ping hostnap could never be sure that the host is off.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+
+# --- what the service, your check and your notification command can see and change ---
+# They can read what the user hostnap may read, and write where that user may, but never to /usr, /boot,
+# /etc or a home folder. /tmp is one of their own. "strict" would close all other folders as well. Then
+# "state_dir" in the configuration could not name one, and hostnapd would have to do without its records.
+# More is possible with "systemctl edit hostnapd", for example:
+#   [Service]
+#   ReadWritePaths=/home/backup/reports
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+# The last three only read whether the clock is synchronised. To set it would need a right that the
+# service does not have.
+SystemCallFilter=@system-service adjtimex clock_adjtime clock_adjtime64
+SystemCallErrorNumber=EPERM
+
+# Left out on purpose:
+#   ProtectProc=              a check like "pgrep backup" would find nothing and call the host unused
+#   ProtectClock=             would forbid to ask whether the clock is synchronised
+#   MemoryDenyWriteExecute=   commands written in JavaScript and some other languages need it
+
+[Install]
+WantedBy=multi-user.target

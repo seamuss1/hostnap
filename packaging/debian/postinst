@@ -1,0 +1,60 @@
+#!/bin/sh
+set -e
+
+configuration=/etc/hostnap/hostnap.toml
+fresh=/run/hostnap-newly-installed
+
+#DEBHELPER#
+
+# "restart" is always safe: hostnapd finds in its journal what it was doing and goes on.
+start_service() {
+    deb-systemd-invoke "$1" hostnapd.service || {
+        echo 'hostnap: The service did not start. "systemctl status hostnapd" shows why.'
+        if [ "$(systemd-detect-virt --container || true)" = lxc ]; then
+            echo 'hostnap: If it says 226/NAMESPACE, read' \
+                 '/usr/share/doc/hostnap/examples/hostnapd-lxc.conf'
+        fi
+    } >&2
+}
+
+# Restarting into a version that refuses the configuration would leave the host without anybody who
+# wakes it. The old version is still in memory and goes on working.
+restart_if_configuration_fits() {
+    # Hints about a good configuration go to the standard output, and problems to the standard error.
+    if [ ! -e "$configuration" ] \
+        || timeout 120 runuser -u hostnap -- /usr/sbin/hostnapd --check > /dev/null; then
+        start_service restart
+    else
+        {
+            echo 'hostnap: The new version cannot use the configuration as it is; the reason is above.'
+            if systemctl is-active --quiet hostnapd.service; then
+                echo 'hostnap: The version from before goes on running until the next restart of this machine.'
+            fi
+            echo "hostnap: Change $configuration, then run: sudo systemctl restart hostnapd"
+        } >&2
+    fi
+}
+
+if [ "$1" = configure ]; then
+    # The configuration and the secrets are for root and the service only.
+    if ! dpkg-statoverride --list /etc/hostnap > /dev/null; then
+        chown root:hostnap /etc/hostnap
+        chmod 0750 /etc/hostnap
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload || true
+        if [ -e "$fresh" ]; then
+            start_service start
+        else
+            case "$(systemctl is-active hostnapd.service || true)" in
+                active | activating | reloading | failed) restart_if_configuration_fits ;;
+            esac
+        fi
+    fi
+    rm -f "$fresh"
+
+    if [ ! -e "$configuration" ]; then
+        echo 'hostnap: Nothing runs yet. To begin, run: sudo hostnap setup'
+    fi
+fi

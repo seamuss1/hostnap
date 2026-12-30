@@ -1,0 +1,9 @@
+Template: hostnap/remove-while-off
+Type: boolean
+Default: false
+Description: Remove hostnap although ${host} is off?
+ ${host} is off, or on its way there or back. Without hostnap nothing wakes
+ it, and nothing starts its guests again.
+ .
+ To keep hostnap for now, refuse. Then run "hostnap wake --wait", and remove
+ the package again when ${host} is on.

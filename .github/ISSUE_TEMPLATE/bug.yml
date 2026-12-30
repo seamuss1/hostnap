@@ -1,0 +1,61 @@
+name: Something does not work
+description: hostnap does something wrong, or you cannot tell why it does something
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Thank you for telling us. If hostnap has forced something off, has switched the host off without
+        being armed, or has shown a secret, please report it in private instead:
+        https://github.com/seamuss1/hostnap/security/advisories/new
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What does "hostnap why" say?
+      description: Copy the output. Replace names that you do not want to show.
+      render: text
+  - type: textarea
+    id: events
+    attributes:
+      label: What do the events say?
+      description: The lines around that time, from "hostnap events --limit 50".
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From "hostnap --version", and how you installed it (package, script, source).
+    validations:
+      required: true
+  - type: input
+    id: systems
+    attributes:
+      label: Systems
+      description: The system of the controller, and the version of Proxmox VE.
+      placeholder: Raspberry Pi OS (Debian 12), Proxmox VE 9.1
+    validations:
+      required: true
+  - type: dropdown
+    id: power
+    attributes:
+      label: How is the host woken?
+      options:
+        - IPMI
+        - Redfish
+        - Wake-on-LAN
+        - Wake-on-LAN with a watt meter
+        - A command of my own
+        - It is not set up yet
+  - type: textarea
+    id: bundle
+    attributes:
+      label: Support bundle
+      description: >-
+        "sudo hostnap support-bundle" puts the checks, the settings and the last events into one file.
+        Names, addresses and secrets are replaced. Please read it before you attach it here.

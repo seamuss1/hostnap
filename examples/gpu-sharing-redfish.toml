@@ -1,0 +1,88 @@
+# hostnap sharing the graphics cards of one Proxmox VE machine, woken through Redfish.
+#
+# People and programs claim a card, for a time and with a name:
+#   hostnap claim run --gpu card0 --ttl 2h --reason "render" -- ./render.sh
+# A claim wakes the host, waits until the card is free and keeps the host on until it ends.
+
+[host]
+name = "titan"
+address = "198.51.100.20"
+
+[host.proxmox]
+endpoints = ["https://198.51.100.20:8006"]
+token_file = "/etc/hostnap/proxmox-token"
+fingerprints = ["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+
+[host.power]
+driver = "redfish"
+url = "https://198.51.100.30"
+user = "hostnap"
+password_file = "/etc/hostnap/redfish-password"
+fingerprints = ["ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"]
+
+# A second witness: a plug that measures the host. hostnap only reads it.
+[host.power.meter]
+url = "http://198.51.100.31"
+mac = "00:00:5E:00:53:31"
+off_below_watts = 15                    # management controller only
+on_above_watts = 60                     # the least the running host ever takes
+
+[host.wake]
+ready_timeout = "15m"                   # this server takes long to start
+
+[[host.guest]]
+vmid = 4201
+name = "inference"
+role = "service"
+reclaimable = true                      # a claim may shut it down (never by force) to get its card
+
+[[host.guest]]
+vmid = 4202
+name = "training"
+role = "on_demand"
+
+[[host.guest]]
+vmid = 4203
+name = "desktop"
+role = "on_demand"
+
+[[host.gpu]]
+name = "card0"
+pci = "0000:03:00.0"                    # lspci -D on the host
+guests = [4201, 4202]
+
+[[host.gpu]]
+name = "card1"
+mapping = "render-card"                 # or a resource mapping from the Proxmox datacenter view
+guests = [4202, 4203]
+
+# Remote desktop to the guest "desktop": connect to the controller, wait, and you are through.
+[[front]]
+kind = "tcp"
+name = "desktop"
+listen = "198.51.100.5:3389"
+target = "198.51.100.43:3389"
+guest = 4203
+wake_on = "rdp"                         # a port scanner does not wake the host
+allow = ["198.51.100.0/24"]
+
+# A magic packet for the guest's network card wakes the host and starts the guest.
+[[front]]
+kind = "wol"
+name = "desktop-magic-packet"
+macs = ["00:00:5E:00:53:43"]
+guest = 4203
+allow = ["198.51.100.0/24"]
+
+[api]
+listen = "198.51.100.5:8420"
+
+# Make a token with: openssl rand -hex 32
+# and its hash with: printf %s "$TOKEN" | sha256sum
+[[api.token]]
+name = "scheduler"
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+rights = ["read", "claim"]
+
+[notify]
+webhook_url_file = "/etc/hostnap/webhook-url"

@@ -1,0 +1,5 @@
+*
+!src/hostnap
+!packaging/demo/demo.py
+**/__pycache__
+**/*.pyc

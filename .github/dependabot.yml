@@ -1,0 +1,17 @@
+# Everything that the workflows and the containers use is pinned. This proposes newer versions.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: docker
+    directories: [/packaging, /packaging/demo]
+    schedule:
+      interval: monthly
+    groups:
+      images:
+        patterns: ['*']

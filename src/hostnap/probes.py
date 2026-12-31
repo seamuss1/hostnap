@@ -208,7 +208,10 @@ class Probes:
     def _presence(self, look: Look, guest: GuestState, config: GuestConfig | None,
                   label: str) -> Iterator[Blocker]:
         """Guests that count as use by running at all. A stopped guest never matters, listed or not."""
-        if guest.running and config is None:
+        if guest.paused:
+            yield Blocker(Kind.UNSAFE, f'guest-paused:{guest.vmid}',
+                          f'{label} is paused in Proxmox. Resume it or stop it before the host can sleep.')
+        elif guest.running and config is None:
             yield Blocker(Kind.IN_USE, f'guest-unlisted:{guest.vmid}',
                           f'{label} is running and is not in the configuration, so it counts as use.')
         elif guest.running and config is not None and config.role is Role.ON_DEMAND:
@@ -563,11 +566,11 @@ def _collected(what: str, check: Callable[[], Iterable[Blocker]]) -> list[Blocke
 
 
 def _has_somebody_to_ask(check: CheckConfig, view: HostView) -> bool:
-    """A check that asks a guest has nobody to ask while that guest is down. If the guests cannot be
-    seen, it is asked: its failure is then one finding more, and its answer may be the only news."""
+    """A check that asks a guest has nobody to ask while it is down or paused. If the guests cannot
+    be seen, its answer may be the only news, so hostnap still asks."""
     if check.guest is None or view.guests is None:
         return True
-    return any(guest.vmid == check.guest and guest.running for guest in view.guests)
+    return any(guest.vmid == check.guest and guest.running and not guest.paused for guest in view.guests)
 
 
 def _busy(finished: Finished) -> bool | None:

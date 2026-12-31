@@ -580,6 +580,20 @@ class Failing(EngineTest):
                 self.assertNotIn('Nothing keeps it on', lab.story())
                 self.assertLessEqual(lab.boots(), 8)
 
+    def test_an_active_or_unreadable_gpu_guest_keeps_the_host_on(self) -> None:
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                lab = self.lab(config(check='5m', sleep=SLOWLY))
+                guest = lab.world.guests[4002]
+                self.assertTrue(guest.gpus)
+                lab.world.start_guest(guest, PERSON)
+                if unreadable:
+                    lab.world.faults.add('pve GET */qemu/4002/status/current', 'garbage', times=None)
+                lab.run(2 * HOUR)
+                expected = 'unread:guest:4002' if unreadable else 'guest-on-demand:4002'
+                self.assertIn(expected, {reason.key for reason in lab.engine.snapshot.reasons})
+                self.assertEqual((lab.phase, self.asked(lab, 'host.shutdown')), (Phase.AWAKE, []))
+
     def test_a_guest_that_cannot_be_read_is_not_another_set_of_guests(self) -> None:
         lab = self.lab()
         lab.world.guests[4101].ignores_shutdown = True

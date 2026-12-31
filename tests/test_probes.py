@@ -851,6 +851,17 @@ class OwnCheckTest(unittest.TestCase):
         self.assertNotIn('check:desk', bench.look(view()), 'a guest that is gone is down')
         self.assertEqual(list(bench.runner.limits), ['nas-busy'])
 
+    def test_an_uncertain_or_paused_guest_blocks_without_an_in_guest_check(self) -> None:
+        bench = Bench(MEDIA + check('desk', 'guest = 4001'), programs={'desk': '{"busy": false}'})
+        for guest in (media(status='paused'), media(status='unknown'), media(status='suspended'),
+                      replace(media(), paused=True)):
+            with self.subTest(guest=guest):
+                bench.runner.limits.clear()
+                findings = bench.look(view(guest))
+                expected = 'guest-paused:4001' if guest.paused else 'unread:guest:4001'
+                self.assertIn(expected, findings)
+                self.assertEqual(bench.runner.limits, {})
+
     def test_a_check_for_a_guest_is_asked_while_the_guests_cannot_be_seen(self) -> None:
         bench = Bench(MEDIA + check('desk', 'guest = 4001'), programs={'desk': '{"busy": true}'})
         unseen = view(guests=None, errors=('The list of guests could not be read.',))
@@ -976,6 +987,54 @@ class WithTheEngineTest(unittest.TestCase):
                 lab.until(Phase.AWAKE)
                 self.assertTrue(self.sleeps(lab, minutes * MINUTE, 1.5 * HOUR), 'it is not waited out twice')
                 self.assertEqual(len(lab.events('fault-tolerated')), 1)
+
+    def test_a_guest_with_unreadable_counters_is_skipped_after_its_fault_is_due(self) -> None:
+        lab = self.lab(idle='5m')
+        lab.world.guests[4001].counters = False
+        lab.run(HOUR - MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'traffic-unread:4001'}))
+        lab.until(Phase.ASLEEP, 12 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')], ['traffic-unread:4001'])
+
+    def traffic_lab(self) -> engine.Lab:
+        settings = engine.config(idle='10m')
+        guests = tuple(replace(guest, traffic_limit=256 * KIB) if guest.vmid == 4001 else guest
+                       for guest in settings.host.guests)
+        lab = engine.Lab(replace(settings, host=replace(settings.host, guests=guests)))
+        self.addCleanup(lab.close)
+        return lab
+
+    def test_traffic_below_one_guests_limit_does_not_mask_another_guests_use(self) -> None:
+        lab = self.traffic_lab()
+        lab.world.set_traffic(4001, 80 * KIB)
+        lab.run(2 * MINUTE)
+        self.assertNotIn('traffic:4001', lab.keys())
+        lab.world.set_traffic(4101, 80 * KIB)
+        lab.run(2 * MINUTE)
+        self.assertEqual(lab.keys(), {'traffic:4101'})
+
+    def test_periodic_traffic_below_its_limit_leaves_the_host_free_to_sleep(self) -> None:
+        lab = self.traffic_lab()
+        begun = lab.world.now
+        for guest in lab.world.guests.values():
+            guest.shutdown_s = 1.0
+        for elapsed in (0, 3 * MINUTE, 6 * MINUTE, 9 * MINUTE):
+            lab.world.after(elapsed, lambda: lab.world.set_traffic(4001, 80 * KIB))
+            lab.world.after(elapsed + MINUTE, lambda: lab.world.set_traffic(4001, 500))
+        lab.until(Phase.ASLEEP, 13 * MINUTE)
+        self.assertGreater(lab.world.now - begun, 10 * MINUTE)
+        self.assertEqual(lab.events('drain-cancelled'), [])
+
+    def test_the_same_burst_on_a_guest_with_a_lower_limit_restarts_idle_time(self) -> None:
+        lab = self.traffic_lab()
+        lab.run(8 * MINUTE)
+        lab.world.set_traffic(4101, 80 * KIB)
+        self.assertTrue(lab.run(2 * MINUTE, lambda: 'traffic:4101' in lab.keys()))
+        self.assertIsNone(lab.engine.snapshot.idle_s)
+        lab.world.set_traffic(4101, 500)
+        lab.run(9 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        lab.until(Phase.DRAINING, 3 * MINUTE)
 
     def test_a_frozen_vm_keeps_the_host_on_and_somebody_is_told(self) -> None:
         lab = self.lab()

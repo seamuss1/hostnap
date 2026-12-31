@@ -204,6 +204,18 @@ class Ordinary(Days):
         self.assertEqual(lab.app.backup.history(1)[0].result, 'ok')
         self.assertNotIn('awake-long', lab.alerts())
 
+    def test_a_backup_window_does_not_suppress_awake_long_while_another_blocker_stands(self) -> None:
+        world = small_lab()
+        world.guests[4001].backup_s = 80 * MINUTE
+        more = NIGHTLY.replace('max_runtime = "1h"', 'max_runtime = "90m"', 1)
+        lab = self.lab(settings(more=more, sleep='awake_alert = "1h"'), world)
+        lab.run_to(self.at(2.5, 1) + 5 * MINUTE)
+        self.assertTrue(lab.app.backup.current())
+        world.guests[4001].paused = True
+        lab.run_to(self.at(2.5, 1) + HOUR + 20 * MINUTE)
+        self.assertTrue(lab.app.backup.current())
+        self.assertIn('awake-long', lab.alerts(), lab.describe())
+
     def test_three_days_with_backups_a_film_in_the_evening_and_a_visitor_at_noon(self) -> None:
         lab = self.lab(settings(more=NIGHTLY + EVENING, power=IPMI + PLUG))
         world = lab.world

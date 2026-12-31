@@ -757,6 +757,8 @@ class GuestConfig:
                                      unit='duration', inherit='host.sleep.guest_stop_timeout')
     traffic_limit: int = _setting(_amount(1, 1024 * MIB, per_second=True), 'traffic above this counts as use',
                                   unit='bytes/s', inherit='host.sleep.traffic_limit')
+    expected_onboot: bool | None = _setting(
+        _yes_no, 'report when the Proxmox autostart setting differs from this value', default=None)
     reclaimable: bool = _setting(_yes_no, 'a GPU claim may shut it down, never by force', default=False)
     idle_stop_s: float | None = _setting(
         _duration(MINUTE, DAY), 'after this long without traffic above its limit, a console, or a wish, '

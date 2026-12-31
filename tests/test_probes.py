@@ -988,6 +988,36 @@ class WithTheEngineTest(unittest.TestCase):
                 self.assertTrue(self.sleeps(lab, minutes * MINUTE, 1.5 * HOUR), 'it is not waited out twice')
                 self.assertEqual(len(lab.events('fault-tolerated')), 1)
 
+    def test_a_parked_guest_with_changed_autostart_is_reported_without_delaying_sleep(self) -> None:
+        settings = engine.config()
+        guests = tuple(replace(guest, expected_onboot=True) if guest.vmid == 4101 else guest
+                       for guest in settings.host.guests)
+        lab = engine.Lab(replace(settings, host=replace(settings.host, guests=guests)))
+        self.addCleanup(lab.close)
+        lab.world.guests[4101].onboot = False
+        lab.world.guests[4101].status = 'stopped'
+        lab.until(Phase.ASLEEP, 12 * MINUTE)
+        [notice] = lab.events('fault-tolerated')
+        self.assertIn('autostart', notice.text)
+        self.assertIn('4101', notice.text)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertFalse(lab.world.guests[4101].running)
+        self.assertEqual(lab.world.entries('guest.start', 'guest:4101'), [])
+
+    def test_a_running_guest_with_changed_autostart_gets_the_fault_tolerance(self) -> None:
+        settings = engine.config(idle='10m')
+        guests = tuple(replace(guest, expected_onboot=True) if guest.vmid == 4101 else guest
+                       for guest in settings.host.guests)
+        lab = engine.Lab(replace(settings, host=replace(settings.host, guests=guests)))
+        self.addCleanup(lab.close)
+        lab.world.guests[4101].onboot = False
+        lab.run(HOUR - MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'guest-onboot:4101'}))
+        self.assertEqual(lab.events('fault-tolerated'), [])
+        lab.until(Phase.ASLEEP, 15 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')], ['guest-onboot:4101'])
+
     def test_a_guest_with_unreadable_counters_is_skipped_after_its_fault_is_due(self) -> None:
         lab = self.lab(idle='5m')
         lab.world.guests[4001].counters = False

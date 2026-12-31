@@ -556,7 +556,8 @@ class Engine:
             power = self._panel.read(shutdown_accepted_at=off_since, drill=op.drill)
             if power.power is Power.OFF:
                 return PveView(self._clock.now(), Power.OFF, False, watts=power.watts), power
-        view = self._pve.view()
+        configs = frozenset(guest.vmid for guest in self._host.guests if guest.expected_onboot is not None)
+        view = self._pve.view(configs=configs) if configs and op.phase is Phase.AWAKE else self._pve.view()
         answer = ApiAnswer(view.at, view.booted_at) if view.api else None
         power = self._panel.read(answer, shutdown_accepted_at=off_since, drill=op.drill)
         return replace(view, power=Power.ON if view.api else power.power, watts=power.watts), power
@@ -637,7 +638,10 @@ class Engine:
         since, counts, until = look.now - (look.mono - first), True, blocker.until
         if blocker.kind is Kind.FAULT:
             fault = tx.fault_seen(blocker.key, blocker.reason, blocker.detail)
-            since, until = fault.first_seen, fault.first_seen + self._sleep.fault_tolerance_s
+            tolerance_s = blocker.fault_tolerance_s
+            if tolerance_s is None:
+                tolerance_s = self._sleep.fault_tolerance_s
+            since, until = fault.first_seen, fault.first_seen + tolerance_s
             counts = fault.tolerated_at is None and tx.now < until
             if fault.tolerated_at is None and not counts:
                 tx.fault_tolerated(blocker.key)

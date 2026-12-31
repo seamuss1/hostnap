@@ -191,7 +191,7 @@ class Probes:
         for guest in view.guests:
             config = self._host.guest(guest.vmid)
             label = _label(guest.vmid, config, guest.name)
-            for check in (self._presence, self._frozen, self._tag, self._traffic, self._lock):
+            for check in (self._presence, self._boot_policy, self._frozen, self._tag, self._traffic, self._lock):
                 found += _collected(f'{check.__name__.strip("_")}:{guest.vmid}',
                                     partial(check, look, guest, config, label))
         present = {guest.vmid for guest in view.guests}
@@ -219,6 +219,18 @@ class Probes:
                           f'{label} is running, and it counts as use for as long as it runs.')
         elif guest.status not in {'running', 'stopped', 'prelaunch'}:
             yield self._unread(look.view, f'guest:{guest.vmid}', f'It is not known whether {label} runs')
+
+    def _boot_policy(self, look: Look, guest: GuestState, config: GuestConfig | None,
+                     label: str) -> Iterator[Blocker]:
+        if look.phase is not Phase.AWAKE or config is None or config.expected_onboot is None \
+                or guest.onboot is config.expected_onboot:
+            return
+        wanted = 'enabled' if config.expected_onboot else 'disabled'
+        what = 'could not be read' if guest.onboot is None else f'differs from the expected value ({wanted})'
+        parked = guest.status == 'stopped'
+        key = 'guest-onboot-stopped' if parked else 'guest-onboot'
+        yield Blocker(Kind.FAULT, f'{key}:{guest.vmid}', f'The Proxmox autostart of {label} {what}.',
+                      fault_tolerance_s=0.0 if parked else None)
 
     def _frozen(self, look: Look, guest: GuestState, config: GuestConfig | None,
                 label: str) -> Iterator[Blocker]:

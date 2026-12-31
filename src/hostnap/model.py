@@ -71,6 +71,7 @@ class Blocker:
     reason: str
     detail: Mapping[str, Any] = field(default_factory=dict)
     until: float | None = None  # when it ends by itself, if known
+    fault_tolerance_s: float | None = None  # override the host default for this fault
 
 
 @dataclass(frozen=True)

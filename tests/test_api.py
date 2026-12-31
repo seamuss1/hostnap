@@ -1476,6 +1476,18 @@ class LookingTest(ServerCase):
         self.ask('POST', '/v1/leases', {'owner': 'ada', 'reason': 'x', 'for_s': 600})
         self.assertEqual(len(self.ask('GET', '/v1/status').json['leases']), 2)
 
+    def test_metrics_uses_the_same_snapshot_as_status(self) -> None:
+        self.server._api._limits = replace(self.limits, status_s=60)
+        now = self.lab.clock.now()
+        asleep = snapshot(now, phase=Phase.ASLEEP, power=Power.OFF, cause='idle', power_reason='ipmi',
+                          since=now - 60, last_asleep=now - 60, looked_at=now)
+        self.lab.engine.snapshot = asleep
+        self.ask('GET', '/v1/status')
+        self.lab.clock.shift += 5
+        self.lab.engine.snapshot = replace(asleep, at=now + 5, looked_at=now + 5)
+        body = self.ask('GET', '/metrics').body.decode()
+        self.assertIn('hostnap_asleep_on_purpose 1\n', body)
+
     def test_last_good_backup_needs_every_guest(self) -> None:
         def good() -> Any:
             return self.ask('GET', '/v1/status').json['backup']['last_good']

@@ -422,10 +422,12 @@ def is_ticking(app: AppLike) -> bool:
     return age_s <= app.config.controller.check_every_s + app.tick_limit_s
 
 
-def build_status(app: AppLike, version: str, problem: str = '') -> Status:
+def build_status(app: AppLike, version: str, problem: str = '',
+                 seen: Snapshot | None = None) -> Status:
     """``problem``: of the API itself. If the database cannot be read there is still the last look of
     the engine, and that is worth more than an error."""
-    seen, now = app.engine.snapshot, app.clock.now()
+    seen = app.engine.snapshot if seen is None else seen
+    now = app.clock.now()
     demands, leases = seen.demands, seen.leases
     live: tuple[claims.ClaimStatus, ...] = ()
     alerts: tuple[AlertLine, ...] = ()
@@ -567,7 +569,7 @@ class Api:
         self._next_report = Deadline(app.clock, 0.0)
         self._testing = threading.Lock()
         self._status_lock = threading.Lock()
-        self._status: tuple[float, Status] | None = None
+        self._status: tuple[float, Snapshot, Status] | None = None
         self.routes = (
             Route('GET', '/', 'read', self._page, True),
             Route('GET', '/healthz', '', self._healthz),
@@ -630,13 +632,17 @@ class Api:
             self._status = None
         self._app.engine.nudge()
 
-    def current(self) -> Status:
+    def _current(self) -> tuple[Snapshot, Status]:
         """One look at the database serves everybody who asks at the same time."""
         with self._status_lock:
             now = self._app.clock.monotonic()
             if self._status is None or not 0 <= now - self._status[0] < self._limits.status_s:
-                self._status = now, build_status(self._app, self._version, self._problem())
-            return self._status[1]
+                seen = self._app.engine.snapshot
+                self._status = now, seen, build_status(self._app, self._version, self._problem(), seen=seen)
+            return self._status[1], self._status[2]
+
+    def current(self) -> Status:
+        return self._current()[1]
 
     # -- looking --
 
@@ -658,7 +664,8 @@ class Api:
 
     def _metrics(self, request: Request) -> Reply:
         request.no_query()
-        return Reply(200, metrics(self.current(), self._app.engine.snapshot).encode(), METRICS_TYPE)
+        seen, status = self._current()
+        return Reply(200, metrics(status, seen).encode(), METRICS_TYPE)
 
     def _events(self, request: Request) -> Reply:
         query = dict(request.query)

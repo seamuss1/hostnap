@@ -288,7 +288,7 @@ def _sample_spans(tx: Tx, since: float) -> list[tuple[float, float, Sample | Non
     now = tx.now
     if now <= since:
         return []
-    samples = [one for one in tx.samples(since) if one.at <= now]     # a stamp in the future is no proof
+    samples = sorted((one for one in tx.samples(since) if one.at <= now), key=lambda one: one.at)
     logged: list[tuple[float, float]] = []
     for run in tx.runs(since):
         last = now if 0 <= now - run.last <= MAX_GAP_S else run.last

@@ -318,6 +318,20 @@ class Events(StoreCase):
                 pass
             self.assertEqual(len(tx.events_after(0, 1000)), 100)
 
+    def test_samples_are_kept_for_ninety_days(self) -> None:
+        store = self.open()
+        with store.tx() as tx:
+            tx.sample('awake', 'old')
+        self.clock.advance(DAY_S)
+        with store.tx() as tx:
+            tx.sample('awake', 'boundary')
+        self.clock.advance(90 * DAY_S)
+        with store.tx() as tx:
+            tx.sample('asleep', '')
+            tx.prune()
+            self.assertEqual([(one.state, one.reason_key) for one in tx.samples(0)],
+                             [('awake', 'boundary'), ('asleep', '')])
+
     def test_a_wrong_date_does_not_erase_the_history(self) -> None:
         store = self.open()
         self.clock.synced = False
@@ -339,6 +353,22 @@ class Events(StoreCase):
             tx.prune()
             self.assertEqual([row['id'] for row in tx.query('SELECT id FROM windows')], ['w1'])
             self.assertEqual([row['id'] for row in tx.query('SELECT id FROM attempts')], ['a-w1'])
+
+    def test_finished_backup_results_are_kept_for_a_year(self) -> None:
+        store = self.open()
+        for window, age in (('old', 366), ('boundary', 365), ('recent', 0)):
+            with store.tx() as tx:
+                opened = tx.now - age * DAY_S
+                tx.execute("INSERT INTO windows VALUES (?, 'nightly', ?, ?, ?, ?, 'closed', 'ok')",
+                           window, window, opened, opened, opened)
+                tx.execute('INSERT INTO attempts (id, window_id, job, ended_at) VALUES (?, ?, ?, ?)',
+                           f'a-{window}', window, 'job', opened)
+        with store.tx() as tx:
+            tx.prune()
+            self.assertEqual([row['id'] for row in tx.query('SELECT id FROM windows ORDER BY opened')],
+                             ['boundary', 'recent'])
+            self.assertEqual([row['id'] for row in tx.query('SELECT id FROM attempts ORDER BY ended_at')],
+                             ['a-boundary', 'a-recent'])
 
     def test_what_is_still_going_on_is_never_pruned(self) -> None:
         store = self.open()

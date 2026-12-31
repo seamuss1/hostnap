@@ -492,6 +492,26 @@ class WhileTheHostIsOff(ClaimsCase):
         with self.process.store.read() as tx:
             self.assertEqual(holds.live_demands(tx), (), 'the claim itself keeps the host on now')
 
+    def test_one_claim_wakes_the_host_and_holds_host_and_card_to_the_same_end(self) -> None:
+        def held() -> list[tuple[str, float | None]]:
+            return [(one.key, one.until) for one in self.process.part.blockers(self.process.look())]
+
+        claim = self.acquire('card1', ttl_s=900)
+        self.assertEqual(self.world.entries('host.on'), [])
+        granted = self.run_until(claim, 'granted')
+        [on] = self.world.entries('host.on', actor=Actor.CONTROLLER)
+        assert granted.granted_at is not None
+        self.assertLess(on.at, granted.granted_at)
+        expires = granted.claim.expires
+        self.assertEqual(expires, granted.granted_at + 900)
+        self.assertEqual(held(), [(f'claim:{claim.claim.id}', expires)])
+        other = self.acquire('card1', owner='bob', wait_s=3600)
+        self.run_for(expires - self.world.now - 30)
+        self.assertEqual((self.state(claim), self.state(other)), ('granted', 'queued'))
+        self.run_until(other, 'granted', 120)
+        self.assertGreaterEqual(self.world.now, expires)
+        self.assertNotIn(f'claim:{claim.claim.id}', [key for key, _ in held()])
+
     def test_a_card_is_not_free_while_proxmox_still_starts_its_guests(self) -> None:
         self.world.guests[MEDIA].up_s = 120.0       # the guest with the card comes after this one
         self.run_until(self.acquire(), 'granted')

@@ -225,6 +225,21 @@ max_runtime = "30m"
                 lab.until(Phase.DRAINING, 10 * MINUTE)
                 self.assertEqual(backups.current(), [], 'the window had ended before')
 
+    def test_a_damaged_record_of_an_open_window_does_not_let_the_host_go(self) -> None:
+        window = ('[[backup.window]]\nname = "nightly"\nat = "23:00"\n[[backup.window.job]]\nname = "all"\n'
+                  'kind = "vzdump"\nguests = [4001]\nstorage = "backup1"\nmax_runtime = "1h"')
+        lab = self.lab(config(more=window))
+        lab.run(1)
+        ports = lab.process.ports
+        backups = BackupWindow(lab.config.backup, lab.store, ports.clock, lab.engine._pve, ports.runner)
+        backups.run_now('nightly')
+        lab.tx(lambda tx: tx.execute("UPDATE windows SET state = '{}'"))
+        lab.tx(lambda tx: tx.execute('DELETE FROM demands'))
+        lab.engine._parts = (*lab.engine._parts, backups)
+        lab.run(30 * MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'part:backup'}))
+        self.assertEqual(lab.events('drain-started'), [])
+
     def test_after_enough_sleeps_in_a_day_the_host_stays_on(self) -> None:
         lab = self.lab(config(check='5m', sleep=f'max_per_day = 2\n{SLOWLY}', wake='linger = "1m"'))
         for _ in range(2):
@@ -1178,6 +1193,19 @@ class Waking(EngineTest):
         self.assertFalse(any(one.argv[-3:] == ('chassis', 'power', 'on')
                              for one in lab.simulation.runner.started))
         self.assertEqual(lab.events('wake-started'), [])
+
+    def test_two_demands_are_one_wake_of_the_host_and_of_no_on_demand_guest(self) -> None:
+        lab = self.asleep()
+        boots = lab.boots()
+        first, second = (lab.demand(reason, source='ssh') for reason in ('the first', 'the second'))
+        self.assertEqual((first.joined, second.joined), (False, True))
+        self.assertEqual(first.demand.id, second.demand.id)
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertEqual(len(self.asked(lab, 'host.on')), 1)
+        self.assertEqual((len(lab.events('wake-started')), lab.boots() - boots), (1, 1))
+        self.assertFalse(lab.world.guests[4002].running)
+        self.assertEqual(self.asked(lab, 'guest.start'), [], 'Proxmox started the others itself')
 
     def test_a_cold_wake_starts_no_guest_before_the_host_is_ready(self) -> None:
         lab = self.lab()
@@ -2254,6 +2282,26 @@ class Hooks(EngineTest):
         self.assertIn('hook-failed', lab.causes())
         self.assertEqual(self.ledger_index(lab, 'guest.shutdown', 'guest:4001'), -1,
                          'the guest was never asked to stop')
+
+    def test_work_that_begins_while_the_before_stop_hook_runs_saves_its_guest(self) -> None:
+        """The program may take minutes. The guest is asked to stop only after another look."""
+        checks = '[[host.check]]\nname = "writer"\ncommand = ["/opt/writer"]\nkind = "job"\n'
+        lab = self.lab(config(more=self.hook('before-stop', guest=4101) + checks))
+        busy = False
+
+        def program(argv, stdin, env):
+            nonlocal busy
+            busy = True
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs.update({
+            'my-hook': program, 'writer': lambda *_: Finished(0, f'{{"busy": {str(busy).lower()}}}', '')})
+        self.assertTrue(lab.run(15 * MINUTE, until=lambda: busy))
+        lab.run(5 * MINUTE)
+        self.assertEqual((lab.phase, lab.keys() - {'drain-backoff'}), (Phase.AWAKE, {'check:writer'}))
+        self.assertEqual([one.subject for one in self.asked(lab, 'guest.shutdown')], ['guest:4001'])
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+        lab.settled()
 
     def test_a_before_stop_hook_without_a_guest_runs_for_every_guest(self) -> None:
         lab = self.lab(config(more=self.hook('before-stop')))

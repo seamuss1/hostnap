@@ -9,12 +9,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from dataclasses import replace
+from contextlib import closing, suppress
+from dataclasses import asdict, replace
 from itertools import pairwise
 from pathlib import Path
 from unittest import mock
 
-from hostnap import backup, holds
+from hostnap import api, backup, holds
 from hostnap.backup import BackupWindow, State
 from hostnap.config import parse
 from hostnap.model import Kind, Mode, Phase, Refused, Unavailable
@@ -511,6 +512,35 @@ class Opening(unittest.TestCase):
         night.down(20 * MINUTE)
         self.assertEqual(night.finish().result, 'ok', night.describe())
         self.assertEqual(night.starts('vzdump'), 1)
+
+    def test_a_result_that_cannot_be_saved_is_read_again_later(self):
+        """Until the disk works again the file says that the run is under way, and its result stays where
+        it ran. So a restart in between loses nothing and makes nothing up."""
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=10 * MINUTE))
+        night.run_until_is('photos', State.RUNNING)
+        nas = night.world.machines[NAS]
+        with mock.patch.object(Store, '_open_disk', side_effect=OSError('no space')):
+            night.store._leave_disk(sqlite3.OperationalError('disk full'))
+            night.run(20 * MINUTE)
+            self.assertIs(night.attempt('photos').state, State.OK, 'the memory knows it')
+            with closing(sqlite3.connect(night.path)) as db:
+                self.assertEqual(db.execute('SELECT state, ended_at FROM attempts').fetchall(),
+                                 [('running', None)])
+            self.assertEqual(len(nas.units), 1, 'the result is still there')
+        night.down(MINUTE)
+        self.assertEqual(night.finish().result, 'ok', night.describe())
+        self.assertEqual((night.starts('save-photos'), nas.units), (1, {}))
+
+    def test_a_job_whose_time_to_start_passed_during_an_outage_is_not_started(self):
+        night = Night(self, WINDOW + VAULT, awake=True, prepare=lambda world: setattr(
+            world.machines['vault'], 'reachable', False))
+        night.run_to(OPENS + 5 * MINUTE)
+        self.assertIs(night.attempt('vault').state, State.WAITING)
+        night.world.machines['vault'].reachable = True
+        night.down(2.5 * HOUR)
+        night.run_until_closed()
+        self.assertEqual(night.outcomes()['vault'], ('failed', 'not_started'))
+        self.assertEqual(night.starts('save-vault'), 0)
 
     def test_without_a_disk_no_window_opens(self):
         night = Night(self, ONE['photos'])
@@ -1067,6 +1097,19 @@ class NeverCutOff(unittest.TestCase):
         night.finish()
         self.assertGreater(night.world.now, OPENS + 100 * MINUTE)
 
+    def test_a_run_that_falls_silent_is_not_let_go_of_like_a_job_that_never_began(self):
+        night = Night(self, WINDOW + PHOTOS.replace('30m', '5h'), prepare=photos(duration_s=4 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        night.world.machines[NAS].reachable = False
+        for _ in range(5):
+            night.run(10 * MINUTE)
+            self.assertEqual((night.attempt('photos').state, night.window().result), (State.RUNNING, ''))
+            self.assertEqual({one.key.partition(':')[0] for one in night.process.found},
+                             {'backup-silent', 'backup-window'})
+        night.run_until_closed()
+        self.assertIs(night.attempt('photos').state, State.LOST)
+        self.assertEqual(len(night.process.part.current()), 1, 'it stays watched')
+
     def test_a_silent_target_counts_as_a_fault_of_one_hour(self):
         night = Night(self, WINDOW + PHOTOS.replace('30m', '5h') + GUEST, prepare=photos(duration_s=4 * HOUR))
         night.run_until_is('photos', State.RUNNING)
@@ -1368,6 +1411,29 @@ class Retries(unittest.TestCase):
         self.assertEqual(len(night.window().attempts), 1)
         self.assertEqual(night.outcomes()['photos'], ('failed', 'exit_code'))
         self.assertEqual(night.starts('save-photos'), 1)
+
+    def test_a_failure_that_would_only_repeat_itself_is_not_retried(self):
+        def dump(fault):
+            return lambda world: setattr(world.guests[4001], 'backup_fault', fault)
+
+        def skipped(world):
+            world.machines[NAS].services['save-database.service'].condition = False
+
+        for job, outcome, prepare in (('guests', 'task_failed', dump('error')),
+                                      ('guests', 'no_volume', dump('no_volume')),
+                                      ('database', 'condition_not_met', skipped)):
+            with self.subTest(outcome):
+                night = Night(self, ONE[job] + 'retries = 3\nretry_backoff = "1m"\n', prepare=prepare)
+                window = night.finish()
+                self.assertEqual([(one.state, one.outcome) for one in window.attempts],
+                                 [(State.FAILED, outcome)])
+
+    def test_a_job_that_somebody_ended_is_not_retried(self):
+        night = Night(self, ONE['database'] + 'retries = 3\nretry_backoff = "1m"\n')
+        night.run_until_is('database', State.RUNNING)
+        nas = night.world.machines[NAS]
+        nas._terminate(nas.units['save-database.service'], timed_out=False)
+        self.assertEqual([one.outcome for one in night.finish().attempts], ['killed'])
 
     def test_a_stopped_job_is_not_retried(self):
         """A stop, a timeout, a failed proof, a reboot or a cut-off is not a reason to run again."""
@@ -1872,6 +1938,19 @@ class ByHand(unittest.TestCase):
         self.assertEqual([night.starts(name) for name in ('save-photos', 'nas:save-database', 'save-vault')],
                          [1, 1, 0])
 
+    def test_repeated_requests_give_a_job_no_more_time(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=5 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        begun, hard_stop = night.attempt('photos').started_at, night.window().hard_stop
+        while night.attempt('photos').state is State.RUNNING and night.world.now < OPENS + 3 * HOUR:
+            with suppress(Refused):
+                night.process.part.run_now('nightly')
+            night.run(5 * MINUTE)
+        night.run_until_closed()
+        self.assertEqual(night.outcomes()['photos'], ('failed', 'time_limit'))
+        self.assertEqual((len(night.process.part.history()), night.window().hard_stop), (1, hard_stop))
+        self.assertLess(night.attempt('photos').ended_at - begun, 40 * MINUTE)
+
     def test_a_request_after_a_reboot_of_the_controller_waits_for_the_scheduled_window(self):
         night = Night(self, WINDOW + PHOTOS + DATABASE)
         night.run_until_is('photos', State.RUNNING)
@@ -1954,6 +2033,29 @@ class Records(unittest.TestCase):
             kept = json.dumps([list(row) for row in tx.query('SELECT * FROM attempts')])
         for word in ('save-photos', 'save-vault', 'verify-photos'):
             self.assertNotIn(word, kept)
+
+    def test_reading_the_records_changes_nothing_and_tells_no_command(self):
+        window = ONE['photos'].replace('save-photos"', 'save-photos", "--for=hunter2"') + VERIFY
+        night = Night(self, window, prepare=photos(exit_code=3))
+
+        def exported():
+            windows = [asdict(api._window(one)) for one in night.process.part.history()]
+            return json.dumps({'windows': windows, 'events': [asdict(one) for one in night.events()],
+                               'reasons': [asdict(one) for one in night.process.found]})
+
+        night.run_until_is('photos', State.RUNNING)
+        for ended in (False, True):
+            with self.subTest(ended=ended):
+                if ended:
+                    night.run_until_closed()
+                before = {path: path.read_bytes() for path in night.path.parent.iterdir()
+                          if not path.name.endswith('-shm')}
+                told = exported()
+                self.assertEqual(told, exported())
+                self.assertEqual(before, {path: path.read_bytes() for path in before})
+                self.assertNotIn('hunter2', told)
+                self.assertNotIn('verify-photos', told)
+                self.assertIn(night.attempt('photos').run['unit'], told, 'its owner can find the run')
 
     def test_people_are_told_what_went_wrong(self):
         night = Night(self, WINDOW + PHOTOS + GUEST, prepare=photos(exit_code=3))

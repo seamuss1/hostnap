@@ -373,7 +373,7 @@ class ThePolicy(IdleCase):
     def test_only_the_guests_with_the_setting_are_touched(self) -> None:
         self.world.start_guest(self.world.guests[LAB], PERSON)    # media and nas run since the boot
         self.world.advance(60)
-        self.run_for(900, lambda: self.asked('shutdown'))
+        self.run_for(900)
         self.assertEqual(self.asked('shutdown'), [DESKTOP])
         self.assertTrue(all(self.world.guests[vmid].running for vmid in (MEDIA, NAS, LAB)))
 

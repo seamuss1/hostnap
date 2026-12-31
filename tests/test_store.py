@@ -528,6 +528,22 @@ class Faults(StoreCase):
             self.clock.advance(60)
         self.assertEqual(blocked, 54)               # the first hour, less its six good minutes
 
+    def test_a_fault_seen_again_and_again_is_one_row_with_its_first_and_last_time(self) -> None:
+        store = self.open()
+        causes = self.causes(store)
+        began = self.clock.wall
+        for _ in range(30):
+            with store.tx() as tx:      # two of them in turn, as every look finds them
+                for key in ('probe:4001', 'probe:4101'):
+                    tx.fault_seen(key, 'It does not answer.')
+                    tx.sample('awake', key)
+                tx.settle_faults({'probe:4001', 'probe:4101'})
+            self.clock.advance(60)
+        with store.read() as tx:
+            self.assertEqual([(one.key, one.first_seen, one.last_seen) for one in tx.faults()],
+                             [('probe:4001', began, began + 29 * 60), ('probe:4101', began, began + 29 * 60)])
+        self.assertEqual(self.causes(store), causes, 'the history does not grow with every look')
+
     def test_a_flickering_fault_is_not_forgotten_at_once(self) -> None:
         store = self.open()
         self.seen(store)

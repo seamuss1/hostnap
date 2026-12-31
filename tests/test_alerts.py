@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from hostnap import holds
 from hostnap.alerts import HEADLINES, LASTING, Alerts, heartbeat
@@ -16,7 +17,7 @@ from hostnap.model import Blocker, Kind, Phase, Power, Unavailable
 from hostnap.sim.controller import SimClock
 from hostnap.sim.truth import Actor
 from hostnap.sim.world import PERSON, World
-from hostnap.store import CAUSES, DAY_S, Severity, Store
+from hostnap.store import CAUSES, DAY_S, Severity, Store, StoreError
 from tests.test_engine_support import Lab, config
 
 MINUTE, HOUR = 60.0, 3600.0
@@ -324,6 +325,47 @@ class WithTheEngine(unittest.TestCase):
                 {'at': seen.since - 1, 'looked_at': seen.since - 1}):
             with self.subTest(changes=changes):
                 self.assertIn('hostnap_asleep_on_purpose 0\n', heartbeat(replace(seen, **changes)))
+
+    def test_only_the_finished_sleep_is_called_planned(self) -> None:
+        """Not its beginning, not one that was cancelled, and not the wake after it."""
+        lab = Lab(config(wake='linger = "1m"'))
+        self.addCleanup(lab.close)
+        told: dict[Phase, set[bool]] = {}
+
+        def note() -> bool:
+            planned = 'hostnap_asleep_on_purpose 1\n' in heartbeat(lab.engine.snapshot)
+            told.setdefault(lab.phase, set()).add(planned)
+            return False
+
+        for _ in range(2):      # the second time over a sleep that has already been completed once
+            lab.run(20 * MINUTE, lambda: note() or lab.phase is Phase.DRAINING)
+            lab.run(10, note)
+            lab.demand()        # cancels it
+            lab.run(5 * MINUTE, lambda: note() or lab.phase is Phase.AWAKE)
+            lab.run(HOUR, lambda: note() or lab.phase is Phase.ASLEEP)
+            lab.run(5 * MINUTE, note)
+            lab.demand()
+            lab.run(20 * MINUTE, lambda: note() or lab.phase is Phase.AWAKE)
+        self.assertEqual((len(lab.events('asleep')), len(lab.events('drain-cancelled'))), (2, 2))
+        others = {Phase.AWAKE, Phase.DRAINING, Phase.RESTORING, Phase.POWERING_OFF, Phase.WAKING}
+        self.assertEqual(told, {Phase.ASLEEP: {True}, **{phase: {False} for phase in others}})
+
+    def test_a_sleep_is_not_called_planned_while_the_power_or_the_records_cannot_be_read(self) -> None:
+        lab = Lab()
+        self.addCleanup(lab.close)
+        lab.until(Phase.ASLEEP)
+        lab.run(MINUTE)
+        self.assertIn('hostnap_asleep_on_purpose 1\n', heartbeat(lab.engine.snapshot))
+        with mock.patch.object(lab.store, 'read', side_effect=StoreError('The database is damaged.')):
+            lab.engine.tick()
+        self.assertIs(lab.phase, Phase.ASLEEP)
+        self.assertIn('hostnap_asleep_on_purpose 0\n', heartbeat(lab.engine.snapshot))
+        lab.run(MINUTE)
+        self.assertIn('hostnap_asleep_on_purpose 1\n', heartbeat(lab.engine.snapshot))
+        lab.world.bmc.reachable = False
+        lab.run(10 * MINUTE, lambda: lab.engine.snapshot.power is Power.UNKNOWN)
+        self.assertEqual((lab.phase, lab.engine.snapshot.power), (Phase.ASLEEP, Power.UNKNOWN))
+        self.assertIn('hostnap_asleep_on_purpose 0\n', heartbeat(lab.engine.snapshot))
 
     def test_an_unexpected_off_alert_leaves_an_existing_guest_failure_open(self) -> None:
         lab = Lab(config(idle='30m'))

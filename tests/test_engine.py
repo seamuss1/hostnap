@@ -11,6 +11,7 @@ from typing import Any
 from unittest import mock
 
 from hostnap import holds
+from hostnap.backup import BackupWindow
 from hostnap.engine import report
 from hostnap.fronts import Fronts, State
 from hostnap.fronts.listener import RelayListener
@@ -139,6 +140,33 @@ class Sleeping(EngineTest):
                 lab.until(Phase.DRAINING)
                 self.assertGreaterEqual(lab.world.now - since, IDLE_S - 1)
 
+    def test_a_full_idle_interval_follows_a_clock_that_is_set(self) -> None:
+        for jump_s in (2 * HOUR, -2 * HOUR):
+            with self.subTest(jump_s=jump_s):
+                lab = self.lab(config(role='ignore'))
+                lab.run(IDLE_S - 50)
+                self.assertGreater(lab.engine.snapshot.idle_s, IDLE_S - 70)
+                lab.clock.jump(jump_s)
+                since = lab.world.now
+                lab.until(Phase.DRAINING)
+                self.assertGreaterEqual(lab.world.now - since, IDLE_S - 1)
+
+    def test_a_demand_restarts_the_idle_time_and_a_monitor_that_polls_does_not(self) -> None:
+        lab = self.lab(config(idle='10m'))
+        lab.run(4 * MINUTE)
+        before = lab.engine.snapshot.idle_s
+        assert before is not None
+        lab.world.set_traffic(4001, 20_000.0)       # below the limit: a monitor asks the guest things
+        lab.run(3 * MINUTE)
+        self.assertAlmostEqual(lab.engine.snapshot.idle_s, before + 3 * MINUTE, delta=30)
+        demand = lab.demand()
+        lab.run(MINUTE)
+        self.assertIsNone(lab.engine.snapshot.idle_s)
+        lab.tx(lambda tx: holds.withdraw(tx, demand.demand.id))
+        ended = lab.world.now
+        lab.until(Phase.DRAINING, 15 * MINUTE)
+        self.assertGreaterEqual(lab.world.now - ended, 10 * MINUTE)
+
     def test_no_sleep_shortly_before_a_scheduled_wake(self) -> None:
         # The lab begins at 07:00.
         lab = self.lab(config(wake='[[host.wake.schedule]]\nname = "soon"\nat = "07:24"'))
@@ -154,6 +182,48 @@ class Sleeping(EngineTest):
         lab = self.lab(config(more=window))
         lab.run(6 * MINUTE)
         self.assertEqual(lab.keys(), {'wake-soon'})
+
+    def test_an_open_backup_window_holds_back_the_idle_sleep_and_the_requested_one(self) -> None:
+        window = '''
+[[backup.target]]
+name = "nas"
+guest = 4101
+address = "192.0.2.51"
+user = "root"
+key_file = "/etc/hostnap/key"
+known_hosts_file = "/etc/hostnap/known_hosts"
+[[backup.window]]
+name = "nightly"
+at = "23:00"
+[[backup.window.job]]
+name = "photos"
+kind = "command"
+target = "nas"
+command = ["/usr/local/bin/save-photos"]
+max_runtime = "30m"
+'''
+        for requested in (False, True):
+            with self.subTest(requested=requested):
+                lab = self.lab(config(more=window, wake='linger = "1m"'))
+                lab.run(1)
+                ports = lab.process.ports
+                backups = BackupWindow(lab.config.backup, lab.store, ports.clock, lab.engine._pve,
+                                       ports.runner, holds.WakeLimits(MINUTE))
+                lab.engine._parts = (*lab.engine._parts, backups)
+                lab.world.stop_guest(lab.world.guests[4101], PERSON)    # so the job only waits
+                backups.run_now('nightly')
+                lab.run(3 * MINUTE)
+                if requested:
+                    lab.engine.sleep_now('me')
+                lab.run(9 * MINUTE)
+                self.assertGreaterEqual(lab.engine.snapshot.idle_s, IDLE_S)
+                [held] = lab.keys()
+                self.assertTrue(held.startswith('backup-window:'), held)
+                self.assertEqual((lab.phase, lab.events('drain-started')), (Phase.AWAKE, []))
+                if requested:
+                    self.assertEqual(lab.engine.snapshot.sleep_request.state, 'waiting')
+                lab.until(Phase.DRAINING, 10 * MINUTE)
+                self.assertEqual(backups.current(), [], 'the window had ended before')
 
     def test_after_enough_sleeps_in_a_day_the_host_stays_on(self) -> None:
         lab = self.lab(config(check='5m', sleep=f'max_per_day = 2\n{SLOWLY}', wake='linger = "1m"'))
@@ -1753,6 +1823,23 @@ class Reasons(EngineTest):
         lab.part.found = []
         lab.until(Phase.DRAINING, 5 * MINUTE)
 
+    def test_a_job_that_its_owner_calls_stuck_after_hours_is_told_and_passed_over(self) -> None:
+        checks = ('[[host.check]]\nname = "copies"\ncommand = ["/opt/copies"]\nkind = "job"\n'
+                  'stuck_after = "6h"')
+        lab = self.lab(config(check='5m', sleep=SLOWLY, more=checks))
+        lab.simulation.runner.programs['copies'] = lambda *_: Finished(0, '{"busy": true}', '')
+        lab.run(6 * HOUR - 5 * MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'check:copies'}))
+        self.assertEqual(lab.events('fault-tolerated'), [])
+        lab.until(Phase.ASLEEP, 30 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')],
+                         ['check-stuck:copies'])
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.run(5 * HOUR)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'check:copies'}),
+                         'after the sleep it is another run with the whole time')
+
     def test_a_failing_step_is_reported_once_and_stops_nothing(self) -> None:
         lab = self.lab()
 
@@ -2229,6 +2316,22 @@ class Hooks(EngineTest):
         lab.restart()
         lab.run(5 * MINUTE)
         self.assertEqual(len(self.runs(lab)), before, 'the failed verdict stands, it is not run again')
+
+    def test_a_guest_whose_before_start_hook_failed_starts_after_a_restart_once_it_passes(self) -> None:
+        lab = self.lab(config(more=self.hook('before-start', guest=4001)))
+        lab.world.guests[4001].onboot = False
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        self.assertTrue(lab.run(10 * MINUTE, until=lambda: bool(self.runs(lab))))
+        self.assertEqual(lab.world.entries('guest.start', 'guest:4001'), [])
+        lab.restart()
+        lab.simulation.runner.programs['my-hook'] = self.program(0)
+        self.assertTrue(lab.run(30 * MINUTE, until=lambda: lab.world.guests[4001].running), lab.story())
+        self.assertEqual(len(self.runs(lab)), 2)
+        lab.until(Phase.AWAKE)
+        lab.run(MINUTE)
+        self.assertNotIn(4001, lab.op.guests, 'nothing is left to be started')
 
     def test_a_demand_that_arrives_while_the_hook_runs_delays_the_drain(self) -> None:
         lab = self.lab(config(more=self.hook('before-drain')))

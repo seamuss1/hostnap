@@ -291,6 +291,20 @@ class Look(unittest.TestCase):
                 self.assertEqual(expected, found)
                 self.assertEqual(shown is DONE, found.ok)
 
+    def test_a_good_exit_status_counts_only_when_certainly_nothing_works_any_more(self) -> None:
+        good = {**LOADED, 'ActiveState': 'active', 'SubState': 'exited', 'ExecMainCode': '1'}
+        self.assertTrue(self.look(show(**good)).ok)
+        for changes, expected in (({'TasksCurrent': ''}, RunState.RUNNING),
+                                  ({'TasksCurrent': 'unknown'}, RunState.RUNNING),
+                                  ({'TasksCurrent': '3'}, RunState.RUNNING),
+                                  ({'ActiveState': 'deactivating', 'SubState': 'stop'}, RunState.RUNNING),
+                                  ({'InvocationID': ''}, RunState.ABSENT)):
+            with self.subTest(changes):
+                self.assertEqual(self.look(show(**good | changes)), Run(expected, BOOT_ID))
+        untold = show(**good).replace('TasksCurrent=[not set]\n', '')
+        with self.assertRaises(Unavailable):
+            self.look(untold)
+
     def test_the_defaults_of_a_forgotten_unit_are_not_a_success(self) -> None:
         self.assertEqual(RunState.ABSENT, self.look(FORGOTTEN).state)
 

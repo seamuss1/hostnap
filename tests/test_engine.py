@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from typing import Any
+from unittest import mock
 
 from hostnap import holds
 from hostnap.engine import report
@@ -16,7 +17,7 @@ from hostnap.ports import Finished
 from hostnap.sim.crash import Cut, Outage, When
 from hostnap.sim.truth import Actor
 from hostnap.sim.world import PERSON, HostState
-from hostnap.store import CAUSES, DAY_S, StoreBusy, StoreError, Tx
+from hostnap.store import CAUSES, DAY_S, Operation, StoreBusy, StoreError, Tx
 from tests.test_engine_support import IPMI, WOL, Lab, config
 
 MINUTE, HOUR = 60.0, 3600.0
@@ -726,6 +727,114 @@ class Failing(EngineTest):
 
 
 class SwitchingOff(EngineTest):
+    def test_a_saved_powering_off_without_an_outcome_keeps_guests_fenced(self) -> None:
+        lab = self.lab()
+        lab.run(MINUTE)
+        lab.watching = False
+        for guest in lab.world.guests.values():
+            guest.status = 'stopped'
+        saved = Operation(phase=Phase.POWERING_OFF, guests=(4001, 4101), id='o-example',
+                          cause='idle', started=lab.world.now)
+        lab.tx(lambda tx: tx.save_operation(saved))
+        lab.restart()
+        lab.run(HOUR)
+        self.assertEqual((lab.op.id, lab.phase), (saved.id, Phase.POWERING_OFF))
+        self.assertEqual(self.asked(lab, 'guest.start') + self.asked(lab, 'host.shutdown'), [])
+        self.assertEqual(lab.events('tick-failed') + lab.events('power-off-lost'), [])
+
+    def test_an_old_same_boot_request_stays_fenced_while_linux_is_stopping(self) -> None:
+        for state in ('stopping', 'starting', 'maintenance', 'offline', 'unknown'):
+            with self.subTest(state=state):
+                lab = self.lab(ssh=True)
+                lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+                lab.until(Phase.POWERING_OFF)
+                lab.world.machines['titan'].system_state = state
+                lab.run(15 * MINUTE)
+                self.assertEqual(lab.phase, Phase.POWERING_OFF)
+                self.assertEqual(lab.events('power-off-lost') + self.asked(lab, 'guest.start'), [])
+                lab.world.machines['titan'].system_state = 'running'
+                lab.until(Phase.AWAKE)
+                lab.settled()
+
+    def test_proxmox_alone_can_settle_a_lost_request_after_the_configured_hour(self) -> None:
+        lab = self.lab(config(sleep='lost_after = "1h"'))
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+        lab.until(Phase.POWERING_OFF)
+        lab.run(HOUR - MINUTE)
+        self.assertEqual(lab.phase, Phase.POWERING_OFF)
+        lab.world.faults.add('pve GET /nodes/titan/tasks', 'garbage', times=None)
+        lab.run(2 * MINUTE)
+        self.assertEqual(lab.phase, Phase.POWERING_OFF)
+        self.assertEqual(lab.events('power-off-lost') + self.asked(lab, 'guest.start'), [])
+        lab.world.faults.clear()
+        lab.until(Phase.AWAKE)
+        self.assertEqual(len(lab.events('power-off-lost')), 1)
+        lab.settled()
+
+    def test_fresh_recovery_waits_without_restarting_guests(self) -> None:
+        lab = self.lab(config(sleep='off_timeout = "5m"'))
+        lab.world.faults.add('pve POST /nodes/titan/status', 'lose_reply')
+        lab.stops_slowly(400)
+        lab.until(Phase.POWERING_OFF)
+        lab.world.advance(10)
+        lab.restart()
+        lab.run(5 * MINUTE)
+        self.assertEqual(lab.phase, Phase.POWERING_OFF)
+        self.assertEqual(self.asked(lab, 'guest.start') + lab.events('power-off-lost'), [])
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(self.asked(lab, 'guest.start'), [])
+
+    def test_fresh_recovery_does_not_repeat_boot_id_reads_on_the_same_boot(self) -> None:
+        lab = self.lab(ssh=True)
+        lab.stops_slowly(180)
+        lab.until(Phase.POWERING_OFF)
+        lab.restart()
+        lab.run(10)
+        with mock.patch.object(lab.engine._ssh, 'boot_id', wraps=lab.engine._ssh.boot_id) as read:
+            lab.run(2 * MINUTE)
+            self.assertEqual(lab.phase, Phase.POWERING_OFF)
+            read.assert_not_called()
+
+    def test_a_different_boot_id_with_no_live_api_cannot_unfence_guests(self) -> None:
+        lab = self.lab(ssh=True)
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+        lab.until(Phase.POWERING_OFF)
+        lab.world.machines['titan'].reboot()
+        lab.world.faults.add('pve GET /nodes/titan/status', 'garbage', times=None)
+        lab.run(15 * MINUTE)
+        self.assertEqual(lab.phase, Phase.POWERING_OFF)
+        self.assertEqual(self.asked(lab, 'guest.start') + lab.events('power-off-lost'), [])
+
+    def test_a_malformed_live_boot_id_does_not_confirm_recovery(self) -> None:
+        lab = self.lab(ssh=True)
+        lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+        lab.until(Phase.POWERING_OFF)
+        pve, ssh = lab.engine._pve, lab.engine._ssh
+        live = replace(pve.view(), booted_at=lab.op.intents['power-off'] + 1)
+        with mock.patch.object(pve, 'view', return_value=live):
+            for output in ('', 'x' * 32):
+                with self.subTest(output=output), mock.patch.object(
+                        ssh, '_ask', return_value=Finished(0, output, '')) as read:
+                    lab.run(20)
+                    read.assert_called()
+                    self.assertEqual(lab.phase, Phase.POWERING_OFF)
+                    self.assertEqual(self.asked(lab, 'guest.start'), [])
+
+    def test_only_an_uptime_after_the_request_is_evidence_of_a_new_boot(self) -> None:
+        for seconds_after_request in (-1, 0, 1):
+            with self.subTest(seconds_after_request=seconds_after_request):
+                lab = self.lab()
+                lab.world.faults.add('pve POST /nodes/titan/status', 'drop', times=None)
+                lab.until(Phase.POWERING_OFF)
+                pve = lab.engine._pve
+                live = pve.view()
+                requested = lab.op.intents['power-off']
+                with mock.patch.object(pve, 'view', return_value=replace(
+                        live, booted_at=requested + seconds_after_request)):
+                    lab.run(20)
+                self.assertEqual(lab.phase, Phase.RESTORING if seconds_after_request > 0
+                                 else Phase.POWERING_OFF)
+
     def test_a_late_off_is_a_finished_sleep(self) -> None:
         lab = self.lab()
         lab.world.host.shutdown_s = 2 * HOUR

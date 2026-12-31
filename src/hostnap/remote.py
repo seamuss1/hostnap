@@ -301,7 +301,8 @@ class RemoteHost:
     def _boot_id_in(self, text: str) -> str:
         plain = text.strip().replace('-', '').lower()
         if not re.fullmatch(r'[0-9a-f]{32}', plain):
-            raise Unavailable(f'{self.name} did not give a usable boot id.', _NEEDED_THERE)
+            raise Unavailable(f'{self.name} did not give a usable boot id.', _NEEDED_THERE,
+                              code='bad_boot_id')
         return plain
 
     def _unclear(self, answer: Finished) -> Unavailable:

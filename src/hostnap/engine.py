@@ -360,8 +360,8 @@ class Engine:
 
     def __init__(self, config: Config, store: Store, clock: Clock, pve: PveClient, panel: PowerPanel,
                  parts: Sequence[Part], *, ssh: RemoteHost | None = None, hooks: HookRunner) -> None:
-        """``ssh`` leads to the host itself and is only used to read its boot id. ``hooks`` runs the
-        owner's own programs at the four fixed moments."""
+        """``ssh`` reads the host's boot identity and shutdown state. ``hooks`` runs the owner's own
+        programs at the four fixed moments."""
         self._config = config
         self._host = config.host
         self._sleep = config.host.sleep
@@ -1422,22 +1422,25 @@ class Engine:
         if now.off:
             return self._fell_asleep(now)
         late = op.deadline is None or now.look.now >= op.deadline
-        if view.api:
-            if self._is_later_boot(op, view):
+        asked = op.sent.get('power-off', op.intents.get('power-off'))
+        if view.api and asked is not None:
+            if view.booted_at is not None and view.booted_at > asked and self._is_later_boot(op, view):
                 return self._cancel(now, f'{name} went down and is on again already.', _End.UNDONE)
             against = self._why_not(now)
             if op.step == 'not-sent' and against is not None:
                 return self._cancel(now, *against)      # nothing has left, so it is not too late
-            if self._age(op.sent.get('power-off', op.intents['power-off'])) >= self._sleep.lost_after_s:
-                return self._lost_request(now)
+            if self._age(asked) >= self._sleep.lost_after_s:
+                if self._can_settle_off(now):
+                    return self._lost_request(now)
+                return self._check_s
             if against is None and not late and self._may_ask_again(now):
                 return self._ask_power_off_again(now)
-        elif self._out_of_sight_s >= STALL_S:
+        elif not view.api and self._out_of_sight_s >= STALL_S:
             if op.step == 'not-sent':
                 return self._lost_sight(now)
             # Nothing can show that it is off. Once it has had its time, turning it on does no harm. Not
             # the deadline counts: that is renewed for an hour while the last reading was still fresh.
-            if self._age(op.intents['power-off']) >= self._sleep.off_timeout_s \
+            if asked is not None and self._age(asked) >= self._sleep.off_timeout_s \
                     and (woken := self._wake_if_asked(now)) is not None:
                 return woken
         if op.attempts == 0 and self._was_away(now):
@@ -1456,7 +1459,23 @@ class Engine:
             return False
         if any(one.kind is Kind.FAULT or one.settling for one in self._relevant(now)):
             return False
-        return op.step == 'not-sent' or self._age(op.intents['ask-off']) >= ASK_AGAIN_S
+        last = op.intents.get('ask-off', op.intents.get('power-off'))
+        return op.step == 'not-sent' or (last is not None and self._age(last) >= ASK_AGAIN_S)
+
+    def _can_settle_off(self, now: _Now) -> bool:
+        """An old request may still be in flight. Look for a working Proxmox node and respect
+        any direct evidence that the operating system is still changing state."""
+        view = now.view
+        if not now.ready or view.tasks is None or view.guests is None or any(
+                guest.status not in ('running', 'stopped') for guest in view.guests):
+            return False
+        if self._ssh is None:
+            return True
+        try:
+            state = self._ssh.ask('systemctl is-system-running').out.strip()
+        except HostnapError:
+            return True
+        return state not in ('initializing', 'starting', 'maintenance', 'stopping', 'offline', 'unknown')
 
     def _lost_request(self, now: _Now) -> float:
         """If hostnap ended before it knew how its request went, the host has refused nothing. Then this is a
@@ -1479,7 +1498,7 @@ class Engine:
             return
         with self._store.tx() as tx:
             if op.attempts == 0:
-                lasted = _span(tx.age(op.intents['power-off']))
+                lasted = _span(tx.age(op.intents.get('power-off', op.started)))
                 tx.event('power-off-slow', f'{name} is still not off {lasted} after it was to shut down. '
                          f'hostnap never cuts the power; it keeps waiting. Look at the screen of {name}. '
                          f'{now.power.text}')
@@ -1833,13 +1852,16 @@ class Engine:
 
     # --- which boot is it -------------------------------------------------------------------
 
-    def _boot_id(self) -> str:
-        """'' if it cannot be read: the time of the boot then has to do."""
+    def _boot_id(self, *, reject_invalid: bool = False) -> str:
+        """Return '' if SSH is unavailable. When checking a restart, a malformed answer can be
+        rejected instead of falling back to the boot time."""
         if self._ssh is None:
             return ''
         try:
             return self._ssh.boot_id()
         except HostnapError as error:
+            if reject_invalid and isinstance(error, Unavailable) and error.code == 'bad_boot_id':
+                raise
             log.warning('the boot id of %s cannot be read: %s', self._host.name, error)
             return ''
 
@@ -1847,7 +1869,10 @@ class Engine:
         """Has the host started again since the drain began? The boot ids decide if both are known."""
         if op.boot_time is None or view.booted_at is None or view.booted_at <= op.boot_time + SAME_BOOT_S:
             return False
-        boot_id = self._boot_id() if op.boot_id else ''
+        try:
+            boot_id = self._boot_id(reject_invalid=True) if op.boot_id else ''
+        except Unavailable:
+            return False
         return boot_id != op.boot_id if boot_id else True
 
     def _is_new_boot(self, op: Operation, view: HostView) -> bool:

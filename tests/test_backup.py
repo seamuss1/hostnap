@@ -400,6 +400,19 @@ class Opening(unittest.TestCase):
         night.run(2 * HOUR)
         self.assertEqual(night.starts('save-photos'), 1)
 
+    def test_a_closed_scheduled_window_cannot_wake_again_on_the_same_date(self):
+        night = Night(self, ONE['photos'])
+        finished = night.finish()
+        self.assertEqual(finished.result, 'ok')
+        self.assertIs(night.world.host.state, HostState.OFF)
+        boots = night.world.host.boots
+        night.config = config(ONE['photos'].replace('07:30', '12:00'))
+        night.down(MINUTE)
+        night.run_to(START + 6 * HOUR)
+        self.assertEqual([one.id for one in night.process.part.history()], [finished.id])
+        self.assertEqual(night.world.host.boots, boots)
+        self.assertEqual(night.starts('save-photos'), 1)
+
     def test_without_catch_up_it_still_opens_at_its_time(self):
         """A tick never comes at the very second. What is off is making up for an outage."""
         window = WINDOW + 'catch_up = "0s"\n' + PHOTOS
@@ -768,11 +781,18 @@ class OnlyOnEvidence(unittest.TestCase):
     def test_a_restart_of_the_target_ends_its_job_as_failed(self):
         for job in ('photos', 'database'):
             with self.subTest(job):
-                night = Night(self, ONE[job])
+                night = Night(self, ONE[job] + 'retries = 1\n')
                 night.run_until_is(job, State.RUNNING)
-                night.world.machines[NAS].reboot()
-                night.finish()
+                original = night.attempt(job)
+                guest = night.world.machines[NAS]
+                self.assertEqual(guest.boot_id.replace('-', ''), original.run['boot_id'])
+                guest.reboot()
+                self.assertNotEqual(guest.boot_id.replace('-', ''), original.run['boot_id'])
+                self.assertNotIn(original.run['unit'], guest.units)
+                self.assertTrue(night.world.guests[4101].running, 'the guest rebooted inside Proxmox')
+                window = night.finish()
                 self.assertEqual(night.outcomes()[job], ('failed', 'target_rebooted'))
+                self.assertEqual([one.id for one in window.attempts], [original.id])
 
     def test_a_restart_of_the_target_while_the_answer_to_the_start_is_lost(self):
         night = Night(self, ONE['photos'], prepare=lambda world: world.faults.add(START_OF['photos'],
@@ -824,10 +844,10 @@ class OnlyOnEvidence(unittest.TestCase):
 
 
 class Verifying(unittest.TestCase):
-    def night(self, **program):
+    def night(self, *, retries=0, **program):
         def prepare(world):
             world.machines[NAS].programs['/usr/local/bin/verify-photos'] = Program(**program)
-        return Night(self, ONE['photos'] + VERIFY, prepare=prepare)
+        return Night(self, ONE['photos'] + VERIFY + f'retries = {retries}\n', prepare=prepare)
 
     def test_a_good_check_makes_it_verified(self):
         night = self.night(duration_s=120.0)
@@ -839,6 +859,37 @@ class Verifying(unittest.TestCase):
         night = self.night(exit_code=1)
         self.assertEqual(night.finish().result, 'failed')
         self.assertEqual(night.outcomes()['photos'], ('failed', 'verify_failed'))
+
+    def test_a_failed_verification_is_never_retried(self):
+        night = self.night(retries=1, exit_code=1)
+        night.repeats_allowed = True
+        window = night.finish()
+        self.assertEqual([(one.state, one.outcome) for one in window.attempts],
+                         [(State.FAILED, 'verify_failed')])
+        self.assertEqual(night.starts('save-photos'), 1)
+
+    def test_database_success_requires_the_configured_backend_check(self):
+        backend = 'database-backend.service'
+        check = f'test "$(/bin/systemctl show --property=ActiveState --value {backend})" = inactive'
+        verify = f'verify = {json.dumps(["/bin/sh", "-c", check])}\n'
+        for job in ('photos', 'database'):
+            for still_running in (True, False):
+                with self.subTest(job=job, still_running=still_running):
+                    def prepare(world):
+                        guest = world.machines[NAS]
+                        guest.services[backend] = Service(Program(duration_s=20 * MINUTE), kind='simple')
+
+                    night = Night(self, ONE[job] + verify, prepare=prepare)
+                    night.run_until_is(job, State.RUNNING)
+                    guest = night.world.machines[NAS]
+                    if still_running:
+                        guest.start_service(backend)
+                    night.run_until(lambda night=night: night.starts('/bin/sh') == 1)
+                    self.assertIs(night.attempt(job).state, State.RUNNING)
+                    night.run_until_closed()
+                    self.assertEqual(night.outcomes()[job],
+                                     ('failed', 'verify_failed') if still_running else ('ok', 'ok'))
+                    self.assertEqual(night.attempt(job).proof, '' if still_running else 'verified')
 
     def test_a_check_is_bounded_too(self):
         night = self.night(duration_s=5 * HOUR)
@@ -1010,6 +1061,10 @@ class NeverDispatchedRelease(unittest.TestCase):
         self.assertEqual(window.result, 'failed')
         self.assertIn('vault', night.attempt('vault').note)
         self.assertLess(night.world.now, OPENS + 30 * MINUTE)     # the lease is an hour
+        self.assertIsNone(night.attempt('vault').started_at)
+        self.assertEqual(night.attempt('vault').run, {})
+        self.assertEqual(night.starts('save-vault'), 0)
+        self.assertEqual(stops_asked(night, f'hostnap-{night.attempt("vault").id}.service'), 0)
 
     def test_a_brief_outage_at_the_start_does_not_cost_the_job(self):
         night = Night(self, WINDOW + VAULT,
@@ -1086,6 +1141,55 @@ class AskAgainAfterGivingUp(unittest.TestCase):
         self.assertEqual(stops_asked(night, unit), before)
         night.finish()
         self.assertEqual(night.outcomes()['photos'], ('lost', 'target_stopped'))
+
+    def test_a_late_boot_identity_keeps_the_original_attempt_and_retries_its_stop(self):
+        def prepare(world):
+            photos(duration_s=3 * HOUR, ignores_term=True)(world)
+            world.faults.add(START_OF['photos'], 'lose_reply')
+
+        night = Night(self, ONE['photos'].replace('30m', '10m'), prepare=prepare)
+        night.run_until(lambda: night.starts('save-photos') == 1)
+        original = night.attempt('photos')
+        self.assertIs(original.state, State.STARTING)
+        self.assertNotIn('boot_id', original.run)
+        nas = night.world.machines[NAS]
+        nas.reachable = False
+        night.run_until_is('photos', State.LOST)
+        self.assertEqual(night.attempt('photos').intent_at, original.intent_at)
+        nas.reachable = True
+        night.run(4 * MINUTE)
+        current = night.attempt('photos')
+        self.assertEqual((current.id, current.intent_at, current.run['unit']),
+                         (original.id, original.intent_at, original.run['unit']))
+        self.assertEqual(current.run['boot_id'], nas.boot_id.replace('-', ''))
+        self.assertIs(current.state, State.LOST)
+        self.assertIsNone(current.ended_at)
+        self.assertGreaterEqual(stops_asked(night, original.run['unit']), 2)
+        self.assertIs(night.world.host.state, HostState.ON)
+        self.assertEqual(night.starts('save-photos'), 1)
+
+    def test_a_reboot_keeps_the_stop_intent_for_a_run_whose_result_is_unavailable(self):
+        night = Night(self, ONE['photos'].replace('30m', '10m'),
+                      prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.STOPPING)
+        original = night.attempt('photos')
+        nas = night.world.machines[NAS]
+        nas.reachable = False
+        night.down(MINUTE)
+        stop = backup.RemoteRuns.stop
+        with mock.patch.object(backup.RemoteRuns, 'stop', autospec=True, side_effect=stop) as requested:
+            night.run(2 * MINUTE)
+        self.assertGreaterEqual(requested.call_count, 1)
+        current = night.attempt('photos')
+        self.assertEqual((current.id, current.run, current.intent_at, current.started_at),
+                         (original.id, original.run, original.intent_at, original.started_at))
+        self.assertIsNone(current.ended_at)
+        before = stops_asked(night, original.run['unit'])
+        nas.reachable = True
+        night.run(3 * MINUTE)
+        self.assertGreater(stops_asked(night, original.run['unit']), before)
+        self.assertIs(night.world.host.state, HostState.ON)
+        self.assertEqual(night.starts('save-photos'), 1)
 
 
 class Retries(unittest.TestCase):
@@ -1243,6 +1347,66 @@ class IsolationAndBounds(unittest.TestCase):
         night.world.faults.add('pve DELETE *', 'drop', times=2)
         night.finish()
         self.assertEqual(night.outcomes()['guests'], ('failed', 'time_limit'))
+
+    def test_an_unavailable_result_still_reaches_its_execution_deadline(self):
+        night = Night(self, ONE['photos'].replace('30m', '10m'),
+                      prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.RUNNING)
+        start = night.attempt('photos')
+        night.run_to(start.started_at + 7 * MINUTE)
+        night.world.machines[NAS].reachable = False
+        stop = backup.RemoteRuns.stop
+        with mock.patch.object(backup.RemoteRuns, 'stop', autospec=True, side_effect=stop) as requested:
+            night.run_to(start.started_at + 10 * MINUTE + 90)
+        self.assertGreaterEqual(requested.call_count, 1)
+        current = night.attempt('photos')
+        self.assertIs(current.state, State.STOPPING)
+        self.assertEqual((current.id, current.run, current.started_at),
+                         (start.id, start.run, start.started_at))
+        self.assertAlmostEqual(current.intent_at, start.started_at + 10 * MINUTE, delta=90)
+        self.assertIsNone(current.ended_at)
+        self.assertIs(night.world.host.state, HostState.ON)
+
+    def test_a_prepare_failure_cannot_delay_a_due_stop(self):
+        other = WINDOW.replace('nightly', 'other').replace('07:30', '20:00') + VAULT + 'slot = "vault"\n'
+        night = Night(self, ONE['photos'].replace('30m', '10m') + other,
+                      prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.RUNNING)
+        start = night.attempt('photos')
+        night.world.advance(start.started_at + 10 * MINUTE - night.world.now)
+        night.process.part.run_now('other')
+        actions = []
+        stop = backup.RemoteRuns.stop
+
+        def stop_first(worker, attempt):
+            actions.append(('stop', attempt.job))
+            stop(worker, attempt)
+
+        def prepare_other(worker, attempt):
+            actions.append(('prepare', attempt.job))
+            raise Unavailable('Target unavailable.', sent=False)
+
+        with mock.patch.object(backup.RemoteRuns, 'stop', stop_first), \
+                mock.patch.object(backup.RemoteRuns, 'prepare', prepare_other):
+            night.run(3 * MINUTE)
+        self.assertIn(('prepare', 'vault'), actions)
+        self.assertEqual(actions[0], ('stop', 'photos'))
+        self.assertGreaterEqual(actions.count(('stop', 'photos')), 2)
+        self.assertIs(night.world.host.state, HostState.ON)
+
+    def test_a_short_loss_of_job_evidence_keeps_the_window_hold(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=15 * MINUTE))
+        night.run_until_is('photos', State.RUNNING)
+        original = night.window()
+        nas = night.world.machines[NAS]
+        nas.reachable = False
+        night.run(3 * MINUTE)
+        self.assertEqual(night.window().lease_until, original.lease_until)
+        self.assertEqual(night.window().result, '')
+        self.assertIn(f'backup-window:{original.id}', [one.key for one in night.process.found])
+        self.assertIsNone(night.attempt('photos').ended_at)
+        nas.reachable = True
+        self.assertEqual(night.finish().result, 'ok')
 
     def test_a_hung_job_frees_its_slot_after_its_limits(self):
         night = Night(self, WINDOW + PHOTOS + DATABASE,

@@ -1265,6 +1265,20 @@ class UnwritableDisk(StoreCase):
             self.assertEqual(tx.mode(), Mode.OBSERVE)
 
 
+class HistoryBytes(StoreCase):
+    def test_missing_pragma_row_returns_zero_history_bytes(self) -> None:
+        store = self.open()
+        with store.read() as tx:
+            self.assertGreater(tx.history_bytes(), 0)
+            real = tx.query_one
+            for missing in ('PRAGMA page_count', 'PRAGMA freelist_count', 'PRAGMA page_size'):
+                def fake(sql: str, *params: object, skip: str = missing) -> sqlite3.Row | None:
+                    return None if sql == skip else real(sql, *params)
+
+                with self.subTest(missing=missing), mock.patch.object(tx, 'query_one', side_effect=fake):
+                    self.assertEqual(tx.history_bytes(), 0)
+
+
 class Proofs(StoreCase):
     def test_what_a_drill_proved_survives_a_restart(self) -> None:
         store = self.open()

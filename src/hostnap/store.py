@@ -608,10 +608,12 @@ class Tx:
 
     def history_bytes(self) -> int:
         """Space used by SQLite pages, excluding free pages that can be reused."""
-        pages = self.query_one('PRAGMA page_count')[0]
-        free = self.query_one('PRAGMA freelist_count')[0]
-        size = self.query_one('PRAGMA page_size')[0]
-        return (pages - free) * size
+        pages = self.query_one('PRAGMA page_count')
+        free = self.query_one('PRAGMA freelist_count')
+        size = self.query_one('PRAGMA page_size')
+        if pages is None or free is None or size is None:
+            return 0
+        return int((pages[0] - free[0]) * size[0])
 
     def prune(self) -> None:
         """Drop old history. Runs by itself every few hundred events. By age only while the

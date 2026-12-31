@@ -510,6 +510,9 @@ def _defaults(kind: type[Any]) -> Any:
 class ControllerConfig:
     """[controller]: the small machine hostnap runs on."""
     state_dir: Path = _setting(_absolute_path, 'where the database lives', default=Path('/var/lib/hostnap'))
+    history_budget: int | None = _setting(
+        _amount(MIB, 1024 * 1024 * MIB), 'warn when the database uses 80% of this space; no size limit is enforced',
+        unit='bytes', default=None)
     time_zone: ZoneInfo | None = _setting(
         _zone, 'the zone all times of day are in; needed as soon as there is one', default=None)
     check_every_s: float = _setting(

@@ -1639,6 +1639,22 @@ class Reasons(EngineTest):
         busy = False
         lab.until(Phase.ASLEEP, 5 * MINUTE)
 
+    def test_history_growth_is_reported_early_without_holding_the_host(self) -> None:
+        settings = config()
+        lab = self.lab(replace(settings, controller=replace(settings.controller, history_budget=1024**2)))
+        lab.run(MINUTE)
+        self.assertEqual(lab.events('fault-tolerated'), [])
+        lab.tx(lambda tx: tx.put('example-history-data', 'x' * (850 * 1024)))
+        lab.until(Phase.ASLEEP, 10 * MINUTE)
+        [notice] = lab.events('fault-tolerated')
+        self.assertEqual(notice.detail['key'], 'history-budget')
+        self.assertLess(lab.tx(Tx.history_bytes), settings.controller.history_budget or 1024**2)
+        lab.run(15 * MINUTE)
+        self.assertEqual(lab.events('fault-tolerated'), [notice])
+        lab.tx(lambda tx: tx.delete('example-history-data'))
+        lab.run(20 * MINUTE)
+        self.assertIn('history-budget', [event.detail['key'] for event in lab.events('fault-cleared')])
+
     def test_a_fault_repaired_before_tolerance_clears_without_an_event(self) -> None:
         lab = self.lab()
         lab.part.found = [Blocker(Kind.FAULT, 'brief-fault', 'A check failed.')]

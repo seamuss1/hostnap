@@ -662,7 +662,7 @@ class Engine:
             # Most checks need the host. Only what is looked at in every tick can be called repaired.
             # The cluster watch looks while the host sleeps, so its fault is over when it is not found.
             keys |= {fault.key for fault in tx.faults()
-                     if not fault.key.startswith(('power-', 'tick', 'cluster-watch'))}
+                     if not fault.key.startswith(('power-', 'tick', 'cluster-watch', 'history-budget'))}
         for fault in tx.settle_faults(keys):
             tx.event('fault-cleared', f'This is over: {fault.reason}', {'key': fault.key})
 
@@ -670,8 +670,15 @@ class Engine:
         """What only the engine knows. The limits on how often to sleep delay it and leave the idle
         time alone; they are no use."""
         name, found = self._host.name, []
+        budget = self._config.controller.history_budget
+        if budget is not None and self._store.durable:
+            used = tx.history_bytes()
+            if used * 5 >= budget * 4:
+                found.append(Blocker(Kind.FAULT, 'history-budget',
+                                     f'The database uses {used / budget:.0%} of its history budget.',
+                                     fault_tolerance_s=0.0))
         if op.phase not in (Phase.AWAKE, Phase.UNKNOWN) or look.view.power is Power.OFF:
-            return []
+            return found
         unseen = self._unseen(look.view)
         if unseen:
             why = f' {look.view.errors[0]}' if look.view.errors else ''

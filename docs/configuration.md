@@ -85,6 +85,7 @@ The small machine hostnap runs on.
 | Setting | Meaning | If left out | Possible |
 | --- | --- | --- | --- |
 | `state_dir` | where the database lives | `/var/lib/hostnap` |  |
+| `history_budget` | warn when the database uses 80% of this space; no size limit is enforced | not set | 1 MiB to 1024 GiB |
 | `time_zone` | the zone all times of day are in; needed as soon as there is one | not set |  |
 | `check_every` | time between two looks while nothing is in progress | `1m` | 5s to 5m |
 | `step_every` | time between two looks while something is in progress | `5s` | 1s to 1m |

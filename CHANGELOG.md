@@ -37,5 +37,8 @@ The first version.
   started, and after the wake, also before every such request that claims, fronts and idle stops
   send. Its exit status is its verdict, and a failure tells you.
 - On-demand guests that have fallen idle are asked to shut down, after a while you set for each.
+- `hostnap report` says what each local day held: its hours off, on and unlogged, and the reasons the
+  host was on. Unlogged is the time in which hostnap did not run, or did not know whether the host was
+  on; it counts as neither on nor off.
 - A simulator, to try all of it without a Proxmox host: `hostnap simulate`.
 - Packages for Debian 12 and 13, Ubuntu 24.04 and Raspberry Pi OS.

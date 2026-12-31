@@ -54,6 +54,7 @@ from .client import (
     BackupRun,
     BackupStatus,
     BackupWindow,
+    DayLine,
     DrillStatus,
     EventLine,
     EventPage,
@@ -75,7 +76,7 @@ from .client import (
 )
 from .config import RIGHTS, ApiConfig, ApiToken, Config, HostPort, describe
 from .doctor import Level, same_machine
-from .engine import Drill, Report, SleepRequest, Snapshot, report
+from .engine import DayHours, Drill, Report, SleepRequest, Snapshot, day_hours, report
 from .fronts import FrontStatus
 from .fronts.limits import Deadline
 from .fronts.message import CONTINUE, END, BadRequest, parse_request
@@ -453,6 +454,15 @@ def _zone(app: AppLike) -> tzinfo | None:
     return app.config.controller.time_zone
 
 
+def _grouped(reasons: Mapping[str, float]) -> Counter[str]:
+    """The reasons of a report: ids taken out, and the kinds of holds counted together."""
+    found: Counter[str] = Counter()
+    for key, seconds in reasons.items():
+        kind = key.partition(':')[0]
+        found[kind if kind in _HOLD_KEYS else key] += seconds       # type: ignore[assignment]
+    return found
+
+
 def _power(seen: Snapshot) -> PowerStatus:
     sources = tuple(PowerSource(one.source, one.power, one.at, one.reason, one.watts, one.changing)
                     for one in seen.power_sources)
@@ -660,28 +670,29 @@ class Api:
         days = request.numbers(days=(7, 0.01, EVENT_KEEP_S / DAY_S))['days']
         with request.room.reports.one(request.caller.place, 'Too many reports are being made already.',
                                       'Try again when the last one is there.'):
-            made = self._read_report(request, days)
-        awake: Counter[str] = Counter()
-        for key, seconds in made.awake_for.items():
-            kind = key.partition(':')[0]
-            awake[kind if kind in _HOLD_KEYS else key] += seconds       # type: ignore[assignment]
+            made, hours = self._read_report(request, days)
+        awake = _grouped(made.awake_for)
+        by_day = tuple(DayLine(one.day, one.off_s, one.on_s, one.unlogged_s, _grouped(one.reasons))
+                       for one in hours)
         traffic = tuple(TrafficLine(one.vmid, one.name, one.limit, one.rate, one.quietest, one.suggested)
                         for one in self._app.probes.traffic)
         return self._tell(request, UsageReport(made.since, made.until, made.seconds, awake, made.sleeps,
-                                               made.would_sleeps, made.used_early, traffic))
+                                               made.would_sleeps, made.used_early, traffic, by_day))
 
-    def _read_report(self, request: Request, days: float) -> Report:
+    def _read_report(self, request: Request, days: float) -> tuple[Report, tuple[DayHours, ...]]:
         """A long history takes a second or more, and the engine cannot use the database meanwhile. So
         reports are made one after another, and after each the database is left to the others for as
-        long as it was taken from them."""
+        long as it was taken from them. The day view reads the same transaction and writes nothing."""
         with self._reporting:
             if request.gone(self._next_report.left()):
                 raise _ClientGone
             with self._app.store.read() as tx:
                 began = self._app.clock.monotonic()
-                made = report(tx, tx.now - days * DAY_S)
+                window = tx.now - days * DAY_S
+                made = report(tx, window)
+                hours = day_hours(tx, window, self._app.config.controller.time_zone)
             self._next_report = Deadline(self._app.clock, self._app.clock.monotonic() - began)
-            return made
+            return made, hours
 
     def _config(self, request: Request) -> Reply:
         request.no_query()

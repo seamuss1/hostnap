@@ -237,6 +237,8 @@ attempts(id, window_id, job, state, handle JSON, intent_at, started_at, ended_at
          seen, outcome, proof, note)
 events(seq INTEGER PRIMARY KEY, at, cause, text, detail JSON)
 samples(at, state, reason_key)                          -- one row per change, for the report
+runs(began, last)                                       -- one row per stretch hostnapd ran; the time
+                                                           between two runs is unlogged
 ```
 
 Times are wall clock. Every load rejects non-finite numbers, and clamps an end that lies
@@ -371,7 +373,7 @@ cannot send a bearer token, so `GET /` also takes the token as the password of a
 | --- | --- | --- |
 | `GET /v1/status` | read | phase, mode, step, reasons, idle countdown, next wake, power with its sources, guests, fronts, claims, open alerts, versions |
 | `GET /v1/events?after=&limit=&cause=` | read | oldest first, `next` for the following page |
-| `GET /v1/report?days=` | read | hours by phase, sleeps, reasons that kept it awake, suggested traffic limits |
+| `GET /v1/report?days=` | read | hours by phase, sleeps, reasons that kept it awake, one row per local day with its off, on and unlogged hours, suggested traffic limits |
 | `GET /v1/config` | read | every setting with its value and origin, secrets hidden |
 | `POST /v1/wake` | wake | `reason`, `for_s?`, `person?` |
 | `GET /v1/demands/<id>` | wake | how the wake went |

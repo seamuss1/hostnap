@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from hostnap import holds
 from hostnap.claims import ClaimRequest, release
 from hostnap.config import Config, parse
-from hostnap.engine import VIRTUAL_STATE, report
+from hostnap.engine import VIRTUAL_STATE, DayHours, day_hours, report
 from hostnap.model import Mode, Phase, Refused
 from hostnap.sim.invariants import Broken
 from hostnap.sim.lab import Lab
@@ -700,6 +700,143 @@ class Clocks(Days):
                          [('2026-03-03', 'ok')], 'once, and an hour late')
         self.assertEqual(lab.alerts(), ['clock-waits'], 'the owner hears that the backup waits for the clock')
         self.ordinary_night(lab, 2)
+
+
+class Reports(Days):
+    """The day report reads the runs and the samples: only the time inside a run counts as a state,
+    a sample speaks until the next one comes, and a silence between two runs is unlogged."""
+
+    def hours(self, lab: Lab, since: float) -> tuple[DayHours, ...]:
+        with lab.app.store.read() as tx:
+            return day_hours(tx, since, lab.config.controller.time_zone)
+
+    def test_the_days_split_at_local_midnight(self) -> None:
+        """Berlin is one hour ahead of UTC on 2 March 2026, so its days hold 16, 24 and 8 of the 48
+        hours of the window — not 17, 24 and 7 as a split at the UTC midnight would give."""
+        lab = self.lab(settings(zone='Europe/Berlin', more=''))
+        lab.run_to(START + 2 * DAY)
+        hours = self.hours(lab, START)
+        self.assertEqual([one.day for one in hours], ['2026-03-02', '2026-03-03', '2026-03-04'])
+        self.assertEqual([round(one.off_s + one.on_s + one.unlogged_s) for one in hours],
+                         [16 * HOUR, 24 * HOUR, 8 * HOUR],
+                         'the split is at the local midnight, not at the UTC one')
+
+    def test_a_day_across_a_dst_change_keeps_its_real_length(self) -> None:
+        """Berlin falls back one hour on 25 October 2026: that day has 25 of them, and the report
+        counts all of it, whatever the clocks did inside."""
+        zone = ZoneInfo('Europe/Berlin')
+        begin = datetime(2026, 10, 24, 12, tzinfo=zone).timestamp()
+        end = datetime(2026, 10, 26, 12, tzinfo=zone).timestamp()     # two of its own days, not of UTC's
+        lab = self.lab(settings(zone='Europe/Berlin', more=''), small_lab(start=begin))
+        lab.run_to(end)
+        hours = self.hours(lab, begin)
+        self.assertEqual([(one.day, round(one.off_s + one.on_s + one.unlogged_s)) for one in hours],
+                         [('2026-10-24', 12 * HOUR), ('2026-10-25', 25 * HOUR), ('2026-10-26', 12 * HOUR)])
+
+    def test_a_silence_is_unlogged_not_guessed(self) -> None:
+        """hostnapd that did not run leaves the time it missed unlogged: it is not counted as off
+        just because the host happened to be off then, nor as on, however the world looked."""
+        lab = self.lab(brisk())
+        lab.run(HOUR)
+        quiet = sum(one.unlogged_s for one in self.hours(lab, START))
+        lab.down(10 * MINUTE)
+        lab.run(HOUR)
+        found = self.hours(lab, START)
+        gap = sum(one.unlogged_s for one in found) - quiet
+        self.assertGreaterEqual(gap, 10 * MINUTE - 1, 'the whole silence is unlogged, to the second')
+        self.assertLess(gap, 12 * MINUTE, 'and only the silence: the ticks around it are logged')
+        self.assertAlmostEqual(sum(one.off_s + one.on_s + one.unlogged_s for one in found),
+                               lab.world.now - START, delta=0.05,
+                               msg='the days still tile the whole window')
+
+    def test_hostnap_that_ran_the_whole_time_has_nothing_unlogged(self) -> None:
+        """The newest note of a run is up to a minute old. That minute is not a silence."""
+        lab = self.lab(brisk())
+        lab.run(HOUR + 40)
+        self.assertEqual([one.unlogged_s for one in self.hours(lab, START + MINUTE)], [0.0])
+
+    def test_time_in_which_the_power_state_was_not_known_is_unlogged(self) -> None:
+        """hostnap ran, and could not tell whether the host was on. That is not counted as on."""
+        lab = self.lab(brisk())
+        lab.run(HOUR)
+
+        def forget(app: App) -> None:
+            with app.store.tx() as tx:
+                tx.execute("UPDATE samples SET state = 'unknown'")
+        lab.do(forget)
+        one, = self.hours(lab, START)
+        self.assertEqual((one.off_s, one.on_s, dict(one.reasons)), (0.0, 0.0, {}))
+        self.assertAlmostEqual(one.unlogged_s, lab.world.now - START, delta=0.05)
+
+    def test_each_sample_counts_until_the_next(self) -> None:
+        """Every stretch of a day belongs to exactly one sample, and every on hour carries exactly
+        the reason of the sample in force: the days and the whole report read the same samples."""
+        lab = self.lab(brisk())
+        self.falls_asleep(lab)                       # the drill left the host awake
+        lab.knock('media', 'somebody opens media')
+        lab.until(lambda: lab.world.guests[MEDIA].ready, BOOT_S)
+        lab.world.person_arrives(MEDIA)
+        lab.run(2 * HOUR)
+        self.assertIs(lab.phase, Phase.AWAKE)
+        lab.world.person_leaves(MEDIA)
+        self.falls_asleep(lab)
+        with lab.app.store.read() as tx:
+            found = day_hours(tx, START, lab.config.controller.time_zone)
+            made = report(tx, START)
+        self.assertEqual([one.day for one in found], ['2026-03-02'], 'the window is within one day')
+        one = found[0]
+        self.assertAlmostEqual(one.off_s + one.on_s + one.unlogged_s, lab.world.now - START, delta=0.05,
+                               msg='the samples tile the window, each stretch counted once')
+        self.assertAlmostEqual(one.unlogged_s, made.seconds.get(Phase.UNKNOWN, 0.0), delta=0.05,
+                               msg='hostnap ran the whole time; only its first look knew nothing')
+        self.assertAlmostEqual(sum(one.reasons.values()), one.on_s, delta=0.05,
+                               msg='every on hour has exactly one reason')
+        awake_s = sum(seconds for state, seconds in made.seconds.items()
+                      if state not in (Phase.ASLEEP, Phase.UNKNOWN))
+        self.assertAlmostEqual(one.on_s, awake_s, delta=0.1,
+                               msg='the days and the report read the same samples')
+        self.assertGreater(one.reasons[f'traffic:{MEDIA}'], 1.5 * HOUR,
+                           'the two hours of the visitor are there under their own reason')
+
+    def test_days_never_delete_the_record(self) -> None:
+        """However often the days are asked for, and however far back the window reaches, reading
+        them changes nothing: the runs, the samples and the events stay as they were."""
+        lab = self.lab(brisk())
+        lab.run(HOUR)
+
+        def counts() -> list[int]:
+            with lab.app.store.read() as tx:
+                return [int(tx.query(f'SELECT count(*) FROM {name}')[0][0])
+                        for name in ('runs', 'samples', 'events')]
+
+        before = counts()
+        for _ in range(3):
+            self.hours(lab, START)
+        self.assertEqual(counts(), before, 'reading the days deletes nothing')
+        found = self.hours(lab, START - DAY)         # a window older than anything in the store
+        self.assertAlmostEqual(sum(one.off_s + one.on_s + one.unlogged_s for one in found),
+                               lab.world.now - START + DAY, delta=0.05)
+
+    def test_a_broken_row_does_not_break_the_days(self) -> None:
+        """A runs row that says the impossible — a began after its own last, a run in the future —
+        is no proof of anything: the days still come, and the time such rows cover is unlogged."""
+        lab = self.lab(brisk())
+        lab.run(HOUR)
+
+        def spoil(app: App) -> None:
+            with app.store.tx() as tx:
+                tx.execute('UPDATE runs SET began = last + 8640000 '
+                           'WHERE rowid = (SELECT max(rowid) FROM runs)')
+                tx.execute('INSERT INTO runs (began, last) VALUES (?, ?)',
+                           lab.world.now + DAY, lab.world.now + DAY)
+        lab.do(spoil)
+        found = self.hours(lab, START)
+        self.assertGreaterEqual(len(found), 1)
+        self.assertAlmostEqual(sum(one.off_s + one.on_s + one.unlogged_s for one in found),
+                               lab.world.now - START, delta=0.05,
+                               msg='the days still tile the window')
+        self.assertGreater(sum(one.unlogged_s for one in found), 0.0,
+                           'the time the broken rows claim has no proof, and is unlogged')
 
 
 if __name__ == '__main__':

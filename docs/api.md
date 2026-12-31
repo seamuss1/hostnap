@@ -278,7 +278,10 @@ again with `after` set to `next`. `more` says that there is more already. `limit
 ### `GET /v1/report`
 
 Right: `read`. How the time was used, for example `GET /v1/report?days=7`, at most 90 days. The key `""`
-in `awake_for_s` stands for time in which nobody used the host. Only one report at a time is made for
+in `awake_for_s` stands for time in which nobody used the host. `days` holds one row per local day of
+the controller's zone: hours off, on and unlogged, and the reasons of the on time. Unlogged is the
+time in which hostnap did not run, or did not know whether the host was on; it counts as neither on
+nor off. Only one report at a time is made for
 each program; otherwise the answer is 503 `busy`.
 
 ```json answer
@@ -314,6 +317,22 @@ each program; otherwise the answer is 503 `busy`.
       "rate": 1000,
       "quietest": 1000,
       "suggested": null
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-03-01",
+      "off_s": 0.0,
+      "on_s": 0.0,
+      "unlogged_s": 58713.5,
+      "reasons": {}
+    },
+    {
+      "day": "2026-03-02",
+      "off_s": 420.0,
+      "on_s": 2066.5,
+      "unlogged_s": 25200.0,
+      "reasons": {"demand": 180.0, "traffic:4001": 1886.5}
     }
   ]
 }

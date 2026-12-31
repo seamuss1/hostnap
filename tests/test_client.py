@@ -17,7 +17,7 @@ from unittest import mock
 from hostnap import client as client_module
 from hostnap.claim_run import ClaimClient
 from hostnap.claims import ClaimRequest, ClaimStatus
-from hostnap.client import Client, EventPage, NotReachable, Status, UsageReport, from_json, to_json
+from hostnap.client import Client, DayLine, EventPage, NotReachable, Status, UsageReport, from_json, to_json
 from hostnap.engine import Drill, Reason, SleepRequest
 from hostnap.model import BadConfig, HostnapError, Kind, Phase, Refused, Unavailable
 from hostnap.store import Severity
@@ -311,6 +311,15 @@ class ShapeTest(unittest.TestCase):
     def test_what_a_newer_daemon_adds_is_passed_over(self) -> None:
         page = to_json(EventPage((), 5, False))
         self.assertEqual(from_json(EventPage, {**page, 'new': {'x': 1}}), EventPage((), 5, False))
+
+    def test_the_report_round_trip_carries_days(self) -> None:
+        """The days of the report travel over the same road as the rest of it, and a daemon that
+        does not know them leaves the report readable: no days, rather than a broken report."""
+        made = UsageReport(100.0, 200.0, {'asleep': 100.0}, {'': 100.0}, 2, 1, 0, (),
+                           (DayLine('2026-03-02', 3600.0, 7200.0, 0.0, {'traffic:4001': 7200.0}),))
+        self.assertEqual(from_json(UsageReport, json.loads(json.dumps(to_json(made)))), made)
+        old = {one: value for one, value in to_json(made).items() if one != 'days'}
+        self.assertEqual(from_json(UsageReport, old).days, ())
 
     def test_what_does_not_fit_is_refused(self) -> None:
         for value in (

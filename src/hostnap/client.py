@@ -309,6 +309,18 @@ class TrafficLine:
 
 
 @dataclass(frozen=True)
+class DayLine:
+    """One local day of the report: hours off, on and unlogged, and the reasons of the on time,
+    by reason key without ids. ``unlogged_s`` is the time in which hostnapd did not run, or did
+    not know whether the host was on."""
+    day: str
+    off_s: float
+    on_s: float
+    unlogged_s: float
+    reasons: Mapping[str, float]
+
+
+@dataclass(frozen=True)
 class UsageReport:
     since: float
     until: float
@@ -318,6 +330,7 @@ class UsageReport:
     would_sleeps: int
     used_early: int                 # sleeps that somebody ended within 15 minutes
     traffic: tuple[TrafficLine, ...]
+    days: tuple[DayLine, ...] = ()        # one row per local day; empty from an older daemon
 
 
 # --- JSON and back ------------------------------------------------------------------------------

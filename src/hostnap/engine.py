@@ -21,6 +21,7 @@ import secrets
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
+from datetime import tzinfo
 from enum import Enum, auto
 from typing import Any, Literal, TypeVar
 
@@ -50,8 +51,8 @@ from .power.panel import LOGIN_FAILURES, LOGIN_PAUSE_S, NETWORK, SAME_BOOT_S
 from .probes import WAKE_UNPROVEN
 from .pve import PveClient, PveView
 from .remote import RemoteHost
-from .schedule import Occurrence
-from .store import DAY_S, Operation, Store, Tx
+from .schedule import Occurrence, split_by_day
+from .store import DAY_S, MAX_GAP_S, Operation, Sample, Store, Tx
 
 log = logging.getLogger('hostnap')
 
@@ -205,6 +206,18 @@ class Report:
 
 
 @dataclass(frozen=True)
+class DayHours:
+    """One local day of the report: hours off, on and unlogged, and the reasons of the on time.
+    ``unlogged_s`` is the time in which hostnapd did not run, or ran and did not know whether the
+    host was on; it is never guessed into a state."""
+    day: str
+    off_s: float
+    on_s: float
+    unlogged_s: float
+    reasons: Mapping[str, float]     # by reason key, without ids; '' is time nobody used the host
+
+
+@dataclass(frozen=True)
 class _Failures:
     """Sleeps in a row that began and came to nothing."""
     at: float                 # when the last one was given up
@@ -236,6 +249,68 @@ def report(tx: Tx, since: float) -> Report:
                             AND at >= ? AND json_valid(detail) AND json_extract(detail, '$.early')""",
                      since)
     return Report(since, tx.now, seconds, awake_for, count('asleep'), count('would-sleep'), int(early[0][0]))
+
+
+def day_hours(tx: Tx, since: float, zone: tzinfo | None) -> tuple[DayHours, ...]:
+    """What each local day held: off, on and unlogged hours, and why the host was on. Only the time
+    inside a run of hostnapd counts as a state, and a sample counts until the next one; the time
+    between two runs has no evidence and is unlogged, never guessed. So is the time in which the
+    power state was not known. The newest run reaches the present while its last note is younger
+    than ``MAX_GAP_S``: the notes are written once a minute, and whoever answers this is the daemon
+    itself. ``zone`` None is the zone of this machine. The view only reads: nothing it says changes
+    the store."""
+    now = tx.now
+    if now <= since:
+        return ()
+    samples = [one for one in tx.samples(since) if one.at <= now]     # a stamp in the future is no proof
+    logged: list[tuple[float, float]] = []
+    for run in tx.runs(since):
+        last = now if 0 <= now - run.last <= MAX_GAP_S else run.last
+        start, end = max(run.began, since), min(last, now)
+        if end > start:
+            if logged and start <= logged[-1][1]:
+                logged[-1] = (logged[-1][0], max(end, logged[-1][1]))
+            else:
+                logged.append((start, end))
+
+    # The stretches of one state or none that tile [since, now]: a run cut by the samples in force,
+    # and the time between two runs left unlogged.
+    points = sorted({since, now, *(start for start, _ in logged), *(end for _, end in logged),
+                     *(sample.at for sample in samples)})
+    spans: list[tuple[float, float, Sample | None]] = []
+    cursor, li, si = since, 0, 0
+    for point in points:
+        if point <= cursor:
+            continue
+        while li < len(logged) and logged[li][1] <= cursor:
+            li += 1
+        while si < len(samples) and samples[si].at <= cursor:
+            si += 1
+        covered = li < len(logged) and logged[li][0] <= cursor
+        spans.append((cursor, point, samples[si - 1] if si and covered else None))
+        cursor = point
+
+    found: list[DayHours] = []
+    index = 0
+    for day, first, last in split_by_day(since, now, zone):
+        off = on = unlogged = 0.0
+        reasons: dict[str, float] = {}
+        while index < len(spans) and spans[index][1] <= first:
+            index += 1
+        for start, end, sample in spans[index:]:
+            if start >= last:
+                break
+            lasted = min(end, last) - max(start, first)
+            if sample is None or sample.state == Phase.UNKNOWN:
+                unlogged += lasted
+            elif sample.state == Phase.ASLEEP:
+                off += lasted
+            else:
+                on += lasted
+                reasons[sample.reason_key] = reasons.get(sample.reason_key, 0.0) + lasted
+        found.append(DayHours(day.isoformat(), round(off, 2), round(on, 2), round(unlogged, 2),
+                              {key: round(seconds, 2) for key, seconds in reasons.items()}))
+    return tuple(found)
 
 
 def drilled(store: Store, panel: PowerPanel) -> bool:
@@ -549,6 +624,7 @@ class Engine:
             self._watch(tx, now)
             state = VIRTUAL_STATE if _recall(tx, VIRTUAL, _Virtual) else str(op.phase)
             tx.sample(state, next((_without_id(one) for one in reasons if one.counts), ''))
+            tx.run()      # proof that hostnapd ran, for the day report; written once a minute
             return replace(now, seq=tx.last_seq())
 
     def _reason(self, tx: Tx, look: Look, blocker: Blocker, dark: bool) -> Reason:

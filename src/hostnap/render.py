@@ -616,10 +616,20 @@ def report(found: UsageReport, look: Look) -> str:
              'unknown': 'on or off, not known', 'draining': 'going to sleep', 'waking': 'waking up'}
     for phase, seconds in sorted(found.phases_s.items(), key=lambda item: -item[1]):
         _add_share(sheet, words.get(phase, phase), seconds, total)
+    names = {str(one.vmid): one.name or f'guest {one.vmid}' for one in found.traffic}
+    if found.days:
+        sheet.heading('Day by day')
+        for one in found.days:
+            top = sorted(one.reasons.items(), key=lambda item: -item[1])[:3]
+            why = ', '.join(_reason_words(key, names) for key, seconds in top if seconds >= MINUTE)
+            sheet.put(f'{one.day}  off {one.off_s / HOUR:4.1f} h  on {one.on_s / HOUR:4.1f} h  '
+                      f'unlogged {one.unlogged_s / HOUR:4.1f} h' + (f'  {why}' if why else ''))
+        if any(one.unlogged_s for one in found.days):
+            sheet.put('Unlogged is the time in which hostnap did not run, or did not know whether the '
+                      'host was on. It counts as neither on nor off.', style='soft')
     awake = [(key, seconds) for key, seconds in sorted(found.awake_for_s.items(), key=lambda item: -item[1])
              if seconds >= MINUTE]
     if awake:
-        names = {str(one.vmid): one.name or f'guest {one.vmid}' for one in found.traffic}
         sheet.heading('What kept it on')
         for key, seconds in awake[:8]:
             _add_share(sheet, _reason_words(key, names), seconds, total)

@@ -19,7 +19,9 @@ from hostnap.store import (
     CAUSES,
     DAY_S,
     DISK_RETRY_S,
+    EVENT_KEEP_S,
     FAULT_GAP_S,
+    MAX_GAP_S,
     MIGRATIONS,
     PRUNE_EVERY,
     Operation,
@@ -520,6 +522,82 @@ class Samples(StoreCase):
             self.assertEqual([(s.at - NOON, s.state) for s in tx.samples(0)],
                              [(0, 'awake'), (200, 'asleep'), (300, 'awake')])
             self.assertEqual([s.state for s in tx.samples(NOON + 250)], ['asleep', 'awake'])
+
+
+class Runs(StoreCase):
+    def test_runs_survive_a_restart_without_duplicates(self) -> None:
+        """The table migrates from a file that has none; a stretch that a restart interrupts is
+        neither lost nor doubled, and a silence longer than the gap begins a new one."""
+        with mock.patch.object(store_module, 'MIGRATIONS', MIGRATIONS[:1]):
+            old = self.open()
+            with old.tx() as tx:
+                tx.event('awake', 'something')
+                tx.sample('asleep', 'x')
+            old.close()
+        store = self.open()
+        with store.read() as tx:
+            self.assertEqual((tx.runs(0), [one.state for one in tx.samples(0)]), ([], ['asleep']))
+        with store.tx() as tx:
+            tx.run()
+        self.clock.advance(100)
+        store.close()                          # the process dies in the middle of a stretch
+        store = self.open()
+        with store.tx() as tx:
+            tx.run()                           # the stretch goes on after the restart
+        self.clock.advance(MAX_GAP_S + 1)
+        with store.tx() as tx:
+            tx.run()                           # the silence was longer than the gap
+        with store.read() as tx:
+            self.assertEqual([(one.began - NOON, one.last - NOON) for one in tx.runs(0)],
+                             [(0, 100), (MAX_GAP_S + 101, MAX_GAP_S + 101)])
+
+    def test_a_run_is_written_once_a_minute_and_not_at_every_tick(self) -> None:
+        store = self.open()
+        for _ in range(4):                     # ticks at 0, 25, 50 and 75 seconds
+            with store.tx() as tx:
+                tx.run()
+            self.clock.advance(25)
+        with store.read() as tx:
+            self.assertEqual([(one.began - NOON, one.last - NOON) for one in tx.runs(0)], [(0, 75)])
+            written = tx.query('SELECT total_changes()')[0][0]
+        with store.tx() as tx:
+            tx.run()                           # 100 seconds: 25 after the last note
+        with store.read() as tx:
+            self.assertEqual(tx.query('SELECT total_changes()')[0][0], written)
+
+    def test_a_run_in_the_future_does_not_stop_the_notes(self) -> None:
+        """A clock that was a day ahead once leaves such a row. The ticks after it are noted in a
+        row of their own, and not only when the clock has caught up."""
+        store = self.open()
+        with store.tx() as tx:
+            tx.execute('INSERT INTO runs (began, last) VALUES (?, ?)', NOON + DAY_S, NOON + DAY_S)
+            tx.run()
+        self.clock.advance(90)
+        with store.tx() as tx:
+            tx.run()
+        with store.read() as tx:
+            self.assertEqual([(one.began - NOON, one.last - NOON) for one in tx.runs(0)],
+                             [(0, 90), (DAY_S, DAY_S)])
+
+    def test_runs_are_pruned_by_age_only(self) -> None:
+        """A 90-day window keeps its runs, whatever their number; only their age lets them go."""
+        store = self.open()
+        for _ in range(100):                  # one stretch a day for a hundred days
+            self.clock.advance(DAY_S)
+            with store.tx() as tx:
+                tx.run()
+        for _ in range(600):                  # many more, all recent
+            self.clock.advance(MAX_GAP_S + 1)
+            with store.tx() as tx:
+                tx.run()
+        with store.tx() as tx:
+            tx.prune()
+        with store.read() as tx:
+            kept = tx.runs(0)
+            cutoff = tx.now - EVENT_KEEP_S
+        self.assertGreaterEqual(len(kept), 600, 'recent runs stay, whatever their number')
+        self.assertTrue(all(one.last >= cutoff for one in kept), 'nothing older than the window is kept')
+        self.assertLess(len(kept), 700, 'the old ones went')
 
 
 class Clocks(StoreCase):

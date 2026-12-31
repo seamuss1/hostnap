@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 from zoneinfo import ZoneInfo
 
 from .model import BadConfig
@@ -111,6 +111,27 @@ class Schedule:
 
     def _exists(self, day: date) -> bool:
         return self._local_date(self._instant(day, time(12))) == day
+
+
+def split_by_day(start: float, end: float, zone: tzinfo | None) -> list[tuple[date, float, float]]:
+    """``[start, end)`` cut at local midnight, as ``(day, from, to)`` in POSIX times, oldest first.
+    ``zone`` None is the zone of this machine. A day a clock change lengthens or shortens keeps its
+    real length, and no phantom day appears: the cuts are the local midnights themselves."""
+    if end <= start:
+        return []
+    found: list[tuple[date, float, float]] = []
+    day = datetime.fromtimestamp(start, zone).date()
+    while start < end:
+        stop = min(_midnight(day + timedelta(days=1), zone), end)
+        if stop > start:
+            found.append((day, start, stop))
+        day += timedelta(days=1)
+        start = stop
+    return found
+
+
+def _midnight(day: date, zone: tzinfo | None) -> float:
+    return datetime.combine(day, time(0), zone).timestamp()
 
 
 def parse_time(text: str) -> time:

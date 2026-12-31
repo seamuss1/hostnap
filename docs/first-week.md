@@ -82,6 +82,10 @@ What kept it on
        2 min   1 %  the traffic of nas was not measured yet
 ```
 
+Between the two parts shown here, the report has one line for each day: its hours off, on and
+unlogged, and what kept the host on that day. Unlogged is the time in which hostnap did not run,
+or did not know whether the host was on.
+
 Look at the last part first. What keeps your host on although nobody uses it?
 
 - A guest that always has some traffic. Raise its `traffic_limit`. If the limit is below what the

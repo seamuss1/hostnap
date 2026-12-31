@@ -7,7 +7,7 @@ from functools import partial
 from typing import Any
 
 from hostnap import holds
-from hostnap.engine import drilled, report
+from hostnap.engine import day_hours, drilled, report
 from hostnap.model import Blocker, Kind, Mode, Phase, Refused
 from hostnap.sim.crash import Lifeline
 from hostnap.sim.truth import Actor
@@ -64,6 +64,20 @@ class Observing(ModesTest):
         self.assertAlmostEqual(found.seconds['virtual-sleep'], 5.8 * HOUR, delta=5 * MINUTE)
         self.assertAlmostEqual(found.awake_for['traffic:4001'], 2 * HOUR, delta=3 * MINUTE)
         self.assertAlmostEqual(sum(found.seconds.values()), found.until - START, delta=MINUTE)
+
+    def test_the_report_carries_the_days(self) -> None:
+        lab = self.lab()
+        lab.run(20 * HOUR)                        # from 07:00 UTC until 03:00 the next day
+        with lab.store.read() as tx:
+            found = report(tx, START)
+            hours = day_hours(tx, START, lab.config.controller.time_zone)
+        self.assertEqual([one.day for one in hours], ['2026-03-02', '2026-03-03'])
+        self.assertEqual([one.off_s for one in hours], [0.0, 0.0],
+                         'a sleep of observe mode counts as on, never as off')
+        self.assertAlmostEqual(sum(one.off_s + one.on_s + one.unlogged_s for one in hours),
+                               found.until - START, delta=0.05)
+        self.assertLess(sum(one.unlogged_s for one in hours), 3 * MINUTE,
+                        'the ticks are closer than the gap that ends a run')
 
     def test_a_report_before_the_first_look_is_empty(self) -> None:
         lab = Lab(armed=False)
@@ -163,6 +177,27 @@ class Arming(ModesTest):
         lab.engine.disarm('me')
         with self.assertRaisesRegex(Refused, 'have changed'):
             lab.engine.arm('me')
+
+    def test_an_unexplained_off_is_not_a_planned_sleep(self) -> None:
+        """The events carry the causes a verdict reads: a completed shutdown says the off was
+        planned and carries its drain seconds; a wake with no completed shutdown after it, and then
+        an off by somebody else, says the last off was not planned."""
+        lab = self.lab(config(idle='30m'), armed=True)
+        lab.until(Phase.ASLEEP, 45 * MINUTE)
+        drained, asleep = lab.events('drain-started')[-1], lab.events('asleep')[-1]
+        self.assertEqual(asleep.detail['took_s'], round(asleep.at - drained.at),
+                         'every completed shutdown carries its drain seconds, from its begin')
+        lab.world.power_on(Actor.OUTSIDER, 'button')
+        lab.until(Phase.AWAKE, 3 * MINUTE)
+        self.assertTrue(lab.run(HOUR, lambda: lab.world.host.state is HostState.ON),
+                        'the host is not fully on, so an outside switch-off would have no effect')
+        lab.world.request_shutdown(Actor.OUTSIDER, 'button')
+        lab.until(Phase.ASLEEP, 5 * MINUTE)
+        causes = lab.causes()
+        woke = max(index for index, cause in enumerate(causes) if cause in ('external-on', 'wake-started'))
+        after = causes[woke:]
+        self.assertEqual(after[-1], 'external-off', 'the last power-off was not hostnap\'s')
+        self.assertNotIn('asleep', after, 'no completed shutdown since the wake: not a planned sleep')
 
 
 class Drilling(ModesTest):

@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from hostnap.model import BadConfig
-from hostnap.schedule import Schedule, load_zone, parse_days, parse_time
+from hostnap.schedule import Schedule, load_zone, parse_days, parse_time, split_by_day
 
 HOUR = 3600.0
 DAY = 24 * HOUR
@@ -62,6 +62,17 @@ class ClockChanges(unittest.TestCase):
         self.assertEqual(daily.latest(second_pass), found)
         self.assertIsNone(daily.due(second_pass, 2 * HOUR, {found.id}))
         self.assertEqual(daily.next_after(found.start).id, '2026-10-26')
+
+    def test_split_by_day_is_correct_over_a_clock_change(self) -> None:
+        autumn = split_by_day(at('2026-10-24T23:00'), at('2026-10-26T01:00'), BERLIN)
+        self.assertEqual([(one[0].isoformat(), round(one[2] - one[1])) for one in autumn],
+                         [('2026-10-24', HOUR), ('2026-10-25', 25 * HOUR), ('2026-10-26', HOUR)])
+        self.assertEqual([one[1] for one in autumn],
+                         [at('2026-10-24T23:00'), at('2026-10-25T00:00'), at('2026-10-26T00:00')])
+        spring = split_by_day(at('2026-03-28T23:00'), at('2026-03-30T01:00'), BERLIN)
+        self.assertEqual([(one[0].isoformat(), round(one[2] - one[1])) for one in spring],
+                         [('2026-03-28', HOUR), ('2026-03-29', 23 * HOUR), ('2026-03-30', HOUR)])
+        self.assertEqual(split_by_day(100.0, 100.0, BERLIN), [])
 
     def test_wall_time_stays_the_same_across_a_change(self) -> None:
         daily = Schedule(time(7), NEW_YORK)

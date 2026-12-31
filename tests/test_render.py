@@ -14,6 +14,7 @@ from hostnap.client import (
     BackupRun,
     BackupStatus,
     BackupWindow,
+    DayLine,
     DrillStatus,
     FrontLine,
     GuestStatus,
@@ -457,6 +458,23 @@ class Report(unittest.TestCase):
         text = render.report(UsageReport(NOW - 7200, NOW, {'virtual-sleep': 7200.0}, {}, 0, 1, 0, ()), PLAIN)
         self.assertIn('the host did not sleep', text)
         self.assertIn('it would have slept for 2 hours in 1 sleep', text)
+
+    def test_the_report_prints_one_row_per_day(self) -> None:
+        """Each day is one row with its hours off, on and unlogged, and the reasons of the on time;
+        a report of a daemon that knows no days says nothing about them."""
+        text = render.report(UsageReport(
+            NOW - 36 * 3600, NOW, {'asleep': 115200.0, 'awake': 7200.0, 'unknown': 7200.0},
+            {'traffic:4001': 7200.0}, 3, 0, 0,
+            (TrafficLine(4001, 'media', 65536, 100.0, 81920.0, 114688),),
+            (DayLine('2026-03-03', 43200.0, 7200.0, 3600.0, {'traffic:4001': 7200.0}),
+             DayLine('2026-03-04', 72000.0, 0.0, 3600.0, {}))), PLAIN)
+        self.assertIn('Day by day', text)
+        self.assertIn('2026-03-03  off 12.0 h  on  2.0 h  unlogged  1.0 h  media was in use', text)
+        self.assertIn('2026-03-04  off 20.0 h  on  0.0 h  unlogged  1.0 h', text)
+        self.assertIn('Unlogged is the time in which hostnap did not run, or did not know', text)
+        without = render.report(UsageReport(NOW - 3600, NOW, {'asleep': 3600.0}, {}, 0, 0, 0, ()), PLAIN)
+        self.assertNotIn('Day by day', without)
+        self.assertNotIn('Unlogged', without)
 
 
 if __name__ == '__main__':

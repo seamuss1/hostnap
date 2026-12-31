@@ -40,6 +40,8 @@ DISK_RETRY_S = 60.0          # how often a store in memory tries the disk again
 EVENT_KEEP_S = 90 * DAY_S
 EVENT_KEEP_ROWS = 100_000
 BACKUP_KEEP_S = 365 * DAY_S
+MAX_GAP_S = 300.0           # a silence longer than this between two ticks ends the run
+RUN_NOTE_S = 60.0           # a run's newest tick is written this often, to spare the disk
 PRUNE_EVERY = 500            # events between two clean-ups
 FAULT_GAP_S = 600.0          # a fault unseen for longer starts its clock again
 TEXT_LIMIT = 500
@@ -196,6 +198,13 @@ class Sample:
 
 
 @dataclass(frozen=True)
+class Run:
+    """One stretch in which hostnapd ran: ``began`` its first tick, ``last`` its newest."""
+    began: float
+    last: float
+
+
+@dataclass(frozen=True)
 class Operation:
     """The journal: where the host is in its life and what was under way.
 
@@ -322,6 +331,12 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """CREATE TABLE samples (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, state TEXT NOT NULL,
             reason_key TEXT NOT NULL) STRICT""",
+    ),
+    (
+        # One row per stretch in which hostnapd ran, for the day report: ``began`` its first tick,
+        # ``last`` its newest. A silence longer than MAX_GAP_S between two ticks begins a new row;
+        # the time between two rows has no evidence and counts as unlogged, never into a state.
+        'CREATE TABLE runs (began REAL NOT NULL, last REAL NOT NULL) STRICT',
     ),
 )
 
@@ -560,6 +575,27 @@ class Tx:
                    (SELECT max(seq) FROM samples WHERE at <= ?), 0) ORDER BY seq""", since)
         return [Sample(*row) for row in rows]
 
+    # -- runs of hostnapd, for the report --
+
+    def run(self) -> None:
+        """Note that hostnapd ran: one row per stretch of ticks. A silence longer than
+        ``MAX_GAP_S`` begins a new row; the time between two rows has no evidence. The row is
+        written once in ``RUN_NOTE_S`` and not at every tick, so that a quiet tick still writes
+        nothing; whoever reads the rows takes the newest one to reach the present while it is
+        younger than ``MAX_GAP_S``. A clock that lies a little behind the last tick moves no row
+        backwards. A row far in the future is left by a clock that was wrong once: a new row
+        begins, or nothing would be noted until the clock had caught up with it."""
+        newest = self.query_one('SELECT last FROM runs ORDER BY rowid DESC LIMIT 1')
+        if newest is None or abs(self.now - newest['last']) > MAX_GAP_S:
+            self.execute('INSERT INTO runs (began, last) VALUES (?, ?)', self.now, self.now)
+        elif self.now - newest['last'] >= RUN_NOTE_S:
+            self.execute('UPDATE runs SET last = ? WHERE rowid = (SELECT max(rowid) FROM runs)', self.now)
+
+    def runs(self, since: float) -> list[Run]:
+        """The runs that reach into ``since`` and after it, oldest first."""
+        rows = self.query('SELECT began, last FROM runs WHERE last >= ? ORDER BY began', since)
+        return [Run(*row) for row in rows]
+
     # -- retention --
 
     def prune(self) -> None:
@@ -573,6 +609,8 @@ class Tx:
         old = self.now - EVENT_KEEP_S
         self.execute('DELETE FROM events WHERE at < ?', old)
         self.execute('DELETE FROM samples WHERE at < ? AND seq < (SELECT max(seq) FROM samples)', old)
+        # Runs go by age only, never by row count: any report window must keep its liveness record.
+        self.execute('DELETE FROM runs WHERE last < ?', old)
         self.execute('DELETE FROM demands WHERE expires < ?', old)
         self.execute(f'DELETE FROM claims WHERE state IN {FINAL_CLAIMS} AND created < ?', old)
         # An attempt without an end is still watched, however old its window is.

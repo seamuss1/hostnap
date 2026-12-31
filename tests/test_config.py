@@ -199,9 +199,11 @@ class Accepted(Case):
         self.assertEqual([guest.stop_timeout_s for guest in found.host.guests], [240, 240])
 
     def test_the_idle_window_comes_with_the_on_demand_role(self) -> None:
-        found = config.parse(BASE + GUEST + 'role = "on_demand"\nidle_stop = "15m"\n')
-        self.assertEqual(found.host.guest(4001).idle_stop_s, 900)
-        self.assertIsNone(config.parse(BASE + GUEST).host.guest(4001).idle_stop_s)
+        desktop = BASE + GUEST + 'role = "on_demand"\n'
+        found = config.parse(desktop + 'idle_stop = "15m"\ntraffic_limit = "50KiB/s"\n')
+        [guest] = found.host.guests
+        self.assertEqual((guest.vmid, guest.idle_stop_s, guest.traffic_limit), (4001, 900, 51200))
+        self.assertIsNone(config.parse(desktop).host.guests[0].idle_stop_s)
 
     def test_schedules_are_ready_to_use(self) -> None:
         text = ZONE + BASE + ('[[host.wake.schedule]]\nname = "office"\nat = 08:00:00\nuntil = "18:00"\n'

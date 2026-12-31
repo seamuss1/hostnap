@@ -201,7 +201,10 @@ class ThePolicy(IdleCase):
         self.assertEqual(self.world.entries('guest.killed'), [])
 
     def test_the_request_is_the_shutdown_of_the_guest_and_never_a_force(self) -> None:
-        self.run_for(900, lambda: not self.world.guests[DESKTOP].running)
+        with unittest.mock.patch.object(self.process.pve, 'shutdown_guest',
+                                        wraps=self.process.pve.shutdown_guest) as shutdown:
+            self.assertTrue(self.run_for(900, lambda: not self.world.guests[DESKTOP].running))
+        shutdown.assert_called_once_with(DESKTOP, 'qemu', 60)
         tasks = [task for task in self.world.tasks if task.id == str(DESKTOP)]
         self.assertEqual([task.type for task in tasks], ['qmstart', 'qmshutdown'])
         self.assertEqual(tasks[-1].exitstatus, 'OK')
@@ -223,6 +226,20 @@ class ThePolicy(IdleCase):
         self.assertIn('console or a Proxmox task', self.why())
         self.world.finish_task(task, 'OK')
         self.run_for(120, lambda: self.asked('shutdown'))
+        self.assertEqual(self.asked('shutdown'), [DESKTOP])
+
+    def test_a_console_on_another_guest_does_not_keep_this_guest_running(self) -> None:
+        self.world.person_works('vncproxy', str(MEDIA), 3600)
+        self.assertTrue(self.run_for(900, lambda: self.asked('shutdown')))
+        self.assertEqual(self.asked('shutdown'), [DESKTOP])
+
+    def test_unreadable_tasks_keep_the_guest_running(self) -> None:
+        fault = self.world.faults.add('pve GET /nodes/titan/tasks', 'status', status=403, times=None)
+        self.run_for(700)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertIn('tasks of the host cannot be read', self.why())
+        self.world.faults.remove(fault)
+        self.assertTrue(self.run_for(120, lambda: self.asked('shutdown')))
         self.assertEqual(self.asked('shutdown'), [DESKTOP])
 
     def test_every_kind_of_console_counts_as_use(self) -> None:
@@ -433,6 +450,23 @@ class ThePolicy(IdleCase):
 
 
 class TheClock(IdleCase):
+    def test_the_guest_gets_the_whole_idle_window(self) -> None:
+        self.run_for(600)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertEqual(self.process.part.idle[0].state, 'idle')
+        self.assertTrue(self.run_for(120, lambda: self.asked('shutdown')))
+        self.assertEqual(self.asked('shutdown'), [DESKTOP])
+
+    def test_traffic_between_two_quiet_spells_resets_the_idle_clock(self) -> None:
+        self.run_for(420)
+        self.world.person_arrives(DESKTOP)
+        self.run_for(120)
+        self.world.person_leaves(DESKTOP)
+        self.run_for(420)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertTrue(self.run_for(300, lambda: self.asked('shutdown')))
+        self.assertEqual(self.asked('shutdown'), [DESKTOP])
+
     def test_samples_at_the_same_time_give_no_rate(self) -> None:
         self.process.tick()
         self.world.advance(60)
@@ -493,6 +527,15 @@ class TheClock(IdleCase):
 
 
 class WhenTheGuestWillNotGo(IdleCase):
+    def test_a_denied_shutdown_records_its_reason_and_leaves_the_guest_running(self) -> None:
+        self.world.faults.add(f'pve POST /nodes/titan/qemu/{DESKTOP}/status/shutdown', 'status', status=403)
+        self.assertTrue(self.run_for(900, lambda: bool(self.events('guest-stop-failed'))))
+        [event] = self.events('guest-stop-failed')
+        self.assertIn('403', event)
+        self.assertEqual(self.details('guest-stop-failed', 'guest'), [DESKTOP])
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertTrue(self.world.guests[DESKTOP].running)
+
     def test_a_guest_that_ignores_the_request_is_never_forced(self) -> None:
         self.world.guests[DESKTOP].ignores_shutdown = True
         self.run_for(700, lambda: self.asked('shutdown'))

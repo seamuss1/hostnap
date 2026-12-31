@@ -104,6 +104,7 @@ fails does not count as a look.
 | `claims.py`, `claim_run.py` | GPU claims, and the command that holds one while a program runs |
 | `backup.py` | the backup window; `remote.py` runs commands over SSH as transient units |
 | `idle_stop.py` | on-demand guests that have fallen idle are asked to shut down |
+| `cluster.py` | the cluster watch: a sleeping host wakes when its vote would bring the quorum back, and the owner is told when it would not |
 | `hooks.py` | the owner's own programs at four fixed moments; the engine and its parts share one runner: one program runs in a tick, its exit is its verdict |
 | `engine.py` | the state machine, idle clock, drill, observe mode |
 | `alerts.py` | which events tell a person, and the notification command or webhook |

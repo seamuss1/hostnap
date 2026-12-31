@@ -37,6 +37,10 @@ The first version.
   started, and after the wake, also before every such request that claims, fronts and idle stops
   send. Its exit status is its verdict, and a failure tells you.
 - On-demand guests that have fallen idle are asked to shut down, after a while you set for each.
+- While the host sleeps, hostnap watches the cluster when you ask it to (`watch` under
+  `[host.cluster]`): it wakes the host when the cluster has lost its quorum and the host's vote would
+  bring it back, and it tells you (`cluster-short`) when the host's vote would not help. hostnap never
+  changes the votes.
 - `hostnap report` says what each local day held: its hours off, on and unlogged, and the reasons the
   host was on. Unlogged is the time in which hostnap did not run, or did not know whether the host was
   on; it counts as neither on nor off.

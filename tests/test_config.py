@@ -153,6 +153,16 @@ class Accepted(Case):
         assert host.ssh
         self.assertEqual((host.ssh.address, host.wake.schedules[0].catch_up_s), ('192.0.2.20', 3 * 3600))
 
+    def test_the_cluster_table_loads_and_refuses(self) -> None:
+        found = config.parse(BASE).host.cluster
+        self.assertIs(found.watch, False, 'the watch is off until the owner turns it on')
+        self.assertEqual(found.confirmations, 3)
+        on = config.parse(BASE + '[host.cluster]\nwatch = true\nconfirmations = 5\n').host.cluster
+        self.assertEqual((on.watch, on.confirmations), (True, 5))
+        self.assert_refused(BASE + '[host.cluster]\nconfirmations = 0\n', 'host.cluster.confirmations')
+        self.assert_refused(BASE + '[host.cluster]\nconfirmations = 11\n', 'host.cluster.confirmations')
+        self.assert_refused(BASE + '[host.cluster]\nwatching = true\n', 'host.cluster.watching')
+
     def test_the_limits_act_in_the_right_order(self) -> None:
         found = config.parse(BACKUP)
         sleep, window = found.host.sleep, found.backup.windows[0]

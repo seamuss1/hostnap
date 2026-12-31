@@ -229,6 +229,15 @@ Wake at a time, and with `until` stay on to the end.
 | `time_zone` | if not the usual one | as `controller.time_zone` |  |
 | `catch_up` | how late the wake may still happen | as `host.wake.catch_up` | 0s to 1d |
 
+## `[host.cluster]`
+
+What hostnap does about the cluster while the host sleeps.
+
+| Setting | Meaning | If left out | Possible |
+| --- | --- | --- | --- |
+| `watch` | watch the cluster while the host sleeps, and wake the host when the cluster has lost its quorum and the host's vote would bring it back | `false` | `true`, `false` |
+| `confirmations` | looks in a row that must confirm the short quorum before a wake is demanded | `3` | 1 to 10 |
+
 ## `[host.ssh]`
 
 Optional, to tell one boot of the host from the next beyond doubt.

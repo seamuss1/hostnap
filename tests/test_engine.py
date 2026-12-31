@@ -920,6 +920,49 @@ class Waking(EngineTest):
         lab.until(Phase.AWAKE)
         self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
 
+    def test_the_wake_for_quorum_completes_only_when_joined(self) -> None:
+        """A wake for the cluster is over when the host is a member of a working cluster again,
+        and not one moment before."""
+        lab = self.asleep()
+        lab.world.host.join_s = 200.0
+        asked = lab.demand('the cluster lost its quorum', source='cluster')
+        lab.run(20 * MINUTE, lambda: lab.world.host.api_up)
+        lab.run(MINUTE)
+        self.assertEqual((lab.phase, lab.engine.snapshot.ready), (Phase.WAKING, False))
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'waiting')
+        self.assertEqual([one.detail['source'] for one in lab.events('wake-started')], ['cluster'])
+        lab.until(Phase.AWAKE)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
+
+    def test_a_transient_read_failure_does_not_add_power_actions(self) -> None:
+        """One cluster read that fails on the way back changes nothing: no second power-on, no
+        failed wake, and the wake goes on to its end."""
+        lab = self.asleep()
+        lab.world.host.join_s = 300.0
+        asked = lab.demand('the cluster lost its quorum', source='cluster')
+        lab.run(20 * MINUTE, lambda: lab.world.host.api_up)
+        lab.world.faults.add('pve GET /cluster/status', 'drop', times=1)
+        on = len(self.asked(lab, 'host.on'))
+        lab.run(2 * MINUTE)
+        self.assertEqual(len(self.asked(lab, 'host.on')), on, 'no second power-on')
+        self.assertEqual(lab.events('wake-failed'), [])
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'waiting')
+        lab.until(Phase.AWAKE)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
+
+    def test_quorum_timeout_fails_the_wake_with_its_reason(self) -> None:
+        """A wake for the cluster that does not result in a member fails, and says why."""
+        lab = self.asleep(config(wake='ready_timeout = "2m"'))
+        lab.world.host.join_s = 2 * HOUR
+        asked = lab.demand('the cluster lost its quorum', source='cluster')
+        lab.run(5 * MINUTE)
+        failed = lab.events('wake-failed')
+        self.assertEqual(len(failed), 1)
+        self.assertIn('not a working member of its cluster', failed[0].text)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'waiting')
+        self.assertEqual(lab.engine.snapshot.ready, False)
+        self.assertIn('not a working member', lab.engine.snapshot.last_failure)
+
     def test_on_but_alone_is_said_and_ends_when_it_joins(self) -> None:
         lab = self.asleep()
         lab.world.host.join_s = 2 * HOUR

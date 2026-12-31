@@ -38,6 +38,18 @@ enough. With two machines, each needs the other, unless you add a
 [QDevice](https://pve.proxmox.com/wiki/Cluster_Manager), a small third voter that can run on the
 controller. `hostnap check` counts the votes, and hostnap never changes them.
 
+While the host sleeps, hostnap can watch the cluster for you. Turn it on with `watch` under
+`[host.cluster]`. hostnap then checks the cluster now and then, and wakes the host when the cluster
+has lost its quorum and the host's vote would bring it back. It waits for several looks in a row that
+agree before it wakes (`confirmations`), so a single look does not wake the host. If the host's vote
+would not bring the quorum back, waking would not help, and hostnap tells you instead; the alert names
+the members that are offline. hostnap never changes the votes.
+
+The watch asks a member that stays on, so `endpoints` under `[host.proxmox]` must name one. Such a
+wake counts as an automatic wake: it waits for the cooldown and shares the daily limit of
+`[host.wake]`. Once the host is on and the cluster needs its vote, the host stays on until the
+others have their majority again without it.
+
 Guests under high availability cannot be on the host. HA would see a sleeping host as a failure.
 
 ## What happens to guests that did not run before?

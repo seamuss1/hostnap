@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from .alerts import Alerts
 from .backup import BackupWindow
 from .claims import Claims
+from .cluster import ClusterWatch
 from .config import (
     CommandPower,
     Config,
@@ -94,6 +95,7 @@ class App:
     claims: Claims
     backup: BackupWindow
     fronts: Fronts
+    cluster_watch: ClusterWatch
     idle_stops: IdleStops
     alerts: Alerts
     engine: Engine
@@ -172,13 +174,15 @@ def _join(config: Config, ports: Ports, store: Store, pve: PveClient, driver: Dr
                           autostart_grace_s=host.wake.autostart_grace_s)
     fronts = Fronts(config.fronts, host, store, clock, pve, lambda: engine.nudge(),
                     rules=_header_rules(config), hooks=hooks)
+    cluster_watch = ClusterWatch(host.cluster, store, clock, pve, limits)
     # Fronts come after the claims: a claim that takes a card in this tick is seen by a front that
     # would start another guest on it. Idle stops come after the fronts: a guest that a front
     # started in this tick is not looked at again in this one.
-    engine = Engine(config, store, clock, pve, panel, [probes, claims, backup, fronts, idle_stops], ssh=ssh,
-                    hooks=hooks)
-    return App(config, clock, store, pve, panel, probes, claims, backup, fronts, idle_stops,
-               Alerts(store, notifier, host.name), engine, ports, limits, tick_limit_s(config))
+    engine = Engine(config, store, clock, pve, panel,
+                    [probes, claims, backup, fronts, cluster_watch, idle_stops], ssh=ssh, hooks=hooks)
+    return App(config, clock, store, pve, panel, probes, claims, backup, fronts, cluster_watch,
+               idle_stops, Alerts(store, notifier, host.name), engine, ports, limits,
+               tick_limit_s(config))
 
 
 # --- the host -----------------------------------------------------------------------------------

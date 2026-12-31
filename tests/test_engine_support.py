@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from hostnap import holds
+from hostnap.cluster import ClusterWatch
 from hostnap.config import Config, parse
 from hostnap.engine import Engine, drilled
 from hostnap.hooks import HookRunner
 from hostnap.model import Blocker, Mode, Phase
-from hostnap.parts import Look
+from hostnap.parts import Look, Part
 from hostnap.power import PowerPanel, ShellyMeter, build_driver
 from hostnap.probes import Probes
 from hostnap.pve import Endpoint, PveClient
@@ -174,7 +175,11 @@ class Lab:
                                                  '/etc/hostnap/known_hosts')) if self.ssh else None
         probes = Probes(host, runner=ports.runner, panel=panel, token_id=pve.token_id,
                         drilled=lambda: drilled(store, panel))
-        engine = Engine(self.config, store, ports.clock, pve, panel, [probes, self.part], ssh=ssh,
+        parts: list[Part] = [probes, self.part]
+        if host.cluster.watch:
+            parts.append(ClusterWatch(host.cluster, store, ports.clock, pve, holds.WakeLimits(
+                host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)))
+        engine = Engine(self.config, store, ports.clock, pve, panel, parts, ssh=ssh,
                         hooks=HookRunner(host, ports.runner, store))
         return Process(engine, store, panel, ports)
 

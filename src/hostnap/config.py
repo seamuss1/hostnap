@@ -713,6 +713,17 @@ class WakeConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ClusterConfig:
+    """[host.cluster]: what hostnap does about the cluster while the host sleeps."""
+    watch: bool = _setting(
+        _yes_no, 'watch the cluster while the host sleeps, and wake the host when the cluster has '
+        'lost its quorum and the host\'s vote would bring it back', default=False)
+    confirmations: int = _setting(
+        _whole(1, 10), 'looks in a row that must confirm the short quorum before a wake is '
+        'demanded', default=3)
+
+
+@dataclass(frozen=True, kw_only=True)
 class LoginConfig:
     """How to log in to a machine over SSH, with its host key known beforehand."""
     port: int = _setting(_whole(1, 65535), 'port of the SSH server', default=22)
@@ -798,6 +809,7 @@ class HostConfig:
     power: PowerConfig = _table(IpmiPower, RedfishPower, WolPower, CommandPower, tag='driver', required=True)
     sleep: SleepConfig = _defaults(SleepConfig)
     wake: WakeConfig = _defaults(WakeConfig)
+    cluster: ClusterConfig = _defaults(ClusterConfig)
     ssh: SshConfig | None = _table(SshConfig)
     guests: tuple[GuestConfig, ...] = _table(GuestConfig, key='guest', many=True)
     gpus: tuple[GpuConfig, ...] = _table(GpuConfig, key='gpu', many=True)

@@ -651,7 +651,9 @@ class Engine:
             del self._first_seen[key]
         if not complete:
             # Most checks need the host. Only what is looked at in every tick can be called repaired.
-            keys |= {fault.key for fault in tx.faults() if not fault.key.startswith(('power-', 'tick'))}
+            # The cluster watch looks while the host sleeps, so its fault is over when it is not found.
+            keys |= {fault.key for fault in tx.faults()
+                     if not fault.key.startswith(('power-', 'tick', 'cluster-watch'))}
         for fault in tx.settle_faults(keys):
             tx.event('fault-cleared', f'This is over: {fault.reason}', {'key': fault.key})
 

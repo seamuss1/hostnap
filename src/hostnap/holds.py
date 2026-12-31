@@ -149,6 +149,12 @@ def _guard(tx: Tx, limits: WakeLimits) -> None:
                       'times within 24 hours, which is the limit.', hint)
 
 
+def budget_spent(tx: Tx, limits: WakeLimits) -> bool:
+    """Are the automatic wakes of the last 24 hours used up? A caller that was refused can tell the
+    daily limit, which lasts for hours, from the cooldown, which is over in minutes."""
+    return _automatic_wakes(tx) >= limits.automatic_per_day
+
+
 def _given_up(tx: Tx) -> bool:
     """Did the last wake fail? With nobody left who waits for it, whoever asks now begins a new
     one, even if the engine has not left the phase yet."""

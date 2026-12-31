@@ -204,7 +204,12 @@ class PveClient:
         try:
             return look._view(configs)
         finally:
-            self._first = look._first
+            self.keep(look)
+
+    def keep(self, look: PveClient) -> None:
+        """A look has ended: the endpoint that answered it is asked first from now on. Without this
+        every look at the cluster of a sleeping host begins with the host and waits out its silence."""
+        self._first = look._first
 
     def _view(self, configs: bool) -> PveView:
         errors: list[str] = []
@@ -294,6 +299,33 @@ class PveClient:
         device_expected, device_present = device
         left = sum(count for name, count in votes.items() if name != self.node and cluster.online(name))
         return left + device_present >= (sum(votes.values()) + device_expected) // 2 + 1
+
+    def would_regain_quorum_with_host(self, cluster: Cluster | None = None) -> bool | None:
+        """Whether the host online again would give the cluster a majority of all votes. True when
+        its vote completes the majority, False when the cluster is still short with it back. None
+        if the votes cannot be told, or the host is not among them. A host that stands alone has
+        no cluster to regain."""
+        cluster = cluster or self.cluster()
+        if not cluster.clustered:
+            return None
+        rows = _rows(self._get('read the votes of the cluster', '/cluster/config/nodes'))
+        votes: dict[str, int] = {}
+        for row in rows:
+            count = _whole(row.get('quorum_votes', 1))   # Corosync's own default
+            if count is None:
+                return None
+            votes[str(row.get('name') or row.get('node'))] = count
+        if self.node not in votes:
+            return None
+        device = _device_votes(_mapping(self._get('read the state of the quorum device',
+                                                  '/cluster/config/qdevice')), sum(votes.values()))
+        if device is None:
+            return None
+        device_expected, device_present = device
+        # A member whose place online cannot be read counts as gone: that only makes the answer
+        # smaller, so a True stays sound and a False asks for no wake.
+        online = sum(count for name, count in votes.items() if name != self.node and cluster.online(name))
+        return online + device_present + votes[self.node] >= (sum(votes.values()) + device_expected) // 2 + 1
 
     def _known_quorum(self, cluster: Cluster) -> bool:
         answer = self.would_keep_quorum_without_host(cluster)

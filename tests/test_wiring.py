@@ -262,7 +262,7 @@ timeout = "12s"
         come after the fronts: a guest that a front started in this tick is not looked at again in
         this one."""
         self.assertEqual([part.name for part in self.assemble(config()).engine._parts],
-                         ['probes', 'claims', 'backup', 'fronts', 'idle-stops'])
+                         ['probes', 'claims', 'backup', 'fronts', 'cluster-watch', 'idle-stops'])
 
     def test_the_parts_share_the_hook_runner_of_the_engine(self) -> None:
         """One hook program runs in one tick, in the whole of hostnap: the engine and the parts that
@@ -324,6 +324,7 @@ allow = ["127.0.0.0/8"]
         self.assertEqual((app.limits.linger_s, app.limits.cooldown_s, app.limits.automatic_per_day),
                          (120, 420, 3))
         self.assertIn(WakeLimits(120, 420, 3), self.given('BackupWindow', app.config).args)
+        self.assertIn(WakeLimits(120, 420, 3), self.given('ClusterWatch', app.config).args)
 
 
 class Simulated(Case):

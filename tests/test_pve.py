@@ -488,6 +488,49 @@ class Quorum(Case):
     def test_a_host_alone_takes_quorum_from_nobody(self) -> None:
         self.assertIs(True, client(Api(standalone())).would_keep_quorum_without_host())
 
+    def test_a_look_hands_back_the_endpoint_that_answered(self) -> None:
+        """The host is the first endpoint and is off. One look waits for it once; the next look
+        begins with the member that answered."""
+        clock = FakeClock()
+        titan = LosesTheHost({}, clock, after=0, silence_s=4.0)
+        atlas = Api(clustered(titan=0))
+        subject = PveClient('titan', [Endpoint('titan', titan), Endpoint('atlas', atlas)], TOKEN, clock)
+        for _ in range(3):
+            look = subject.limited()
+            self.assertTrue(look.cluster().quorate)
+            subject.keep(look)
+        self.assertEqual((len(titan.calls), len(atlas.calls)), (1, 3))
+        self.assertEqual(clock.passed, 4.0)
+
+    def test_regain_quorum_with_host(self) -> None:
+        """The mirror of ``would_keep_quorum_without_host``, for a host that is asleep: would its
+        vote give the short cluster a majority once it is back online?"""
+        def regains(**options: Any) -> bool | None:
+            return client(Api(clustered(quorate=0, titan=0, **options))).would_regain_quorum_with_host()
+        ffsplit = {'Algorithm': 'Fifty-Fifty split', 'State': 'Connected'}
+        for expected, options in (
+                (True, {'others': {'atlas': 1, 'hermes': 0}}),                    # 1 + the host: 2 of 3
+                (False, {'others': {'atlas': 0, 'hermes': 0}}),                   # the host alone: 1 of 3
+                (True, {'others': {'atlas': 0}, 'qdevice': ffsplit}),             # device + the host: 2 of 3
+                (False, {'others': {'atlas': 0},
+                         'qdevice': {**ffsplit, 'State': 'Connect failed'}}),     # device down: 1 of 3
+                (None, {'qdevice': {'Algorithm': 'new', 'State': 'Connected'}})):
+            with self.subTest(options):
+                self.assertIs(expected, regains(**options))
+        # A host that is not among the votes, or votes that cannot be read, authorizes nothing.
+        not_a_member = clustered(quorate=0, titan=0, others={'atlas': 1}) | {
+            'GET /cluster/config/nodes': data([{'node': 'atlas', 'quorum_votes': '1'}])}
+        self.assertIsNone(client(Api(not_a_member)).would_regain_quorum_with_host())
+        unreadable = clustered(quorate=0, titan=0, others={'atlas': 1}) | {
+            'GET /cluster/config/nodes': data([{'node': 'titan', 'quorum_votes': 'x'}])}
+        self.assertIsNone(client(Api(unreadable)).would_regain_quorum_with_host())
+        for answers in ({'GET /cluster/config/nodes': error(500)},
+                        {'GET /cluster/config/qdevice': error(500)}):
+            with self.subTest(answers):
+                self.raises(Rejected, lambda answers=answers: client(
+                    Api(clustered(quorate=0, titan=0) | answers)).would_regain_quorum_with_host())
+        self.assertIsNone(client(Api(standalone())).would_regain_quorum_with_host())
+
     def test_unreadable_votes_are_unknown_in_the_view(self) -> None:
         for change in ({'GET /cluster/config/nodes': error(500)},
                        {'GET /cluster/config/qdevice': error(500)},

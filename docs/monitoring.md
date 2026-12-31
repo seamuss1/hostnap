@@ -83,6 +83,7 @@ come twice, and none is lost.
 | `sleep-limit` | has slept too often today | It stays on until the first of these sleeps is a day old. |
 | `wake-failed` | did not wake up | It was asked to start and did not get ready in time. |
 | `not-joined` | is on but not in its cluster | It answers, but the cluster does not see it. |
+| `cluster-short` | its cluster has lost its quorum | The host is asleep, and its vote would not bring the quorum back, so waking it would not help. The text names the members that are offline. hostnap never changes the votes. |
 | `guest-start-failed` | came back without a guest | A guest that ran before the sleep does not run again. hostnap tries three times, and for six hours while Proxmox holds the guest locked, for a backup for example. |
 | `guest-stop-failed` | a guest still runs after its claim | A claim on a graphics card had started it, and it does not go down after the claim; or an on-demand guest that fell idle was asked to shut down, and it does not go. hostnap tries again for a day, then leaves it to you. |
 | `awake-long` | is on without being used | Something other than use has kept it on for 4 hours. |

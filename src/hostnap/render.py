@@ -206,6 +206,10 @@ def lead(status: Status, zone: tzinfo | None) -> str:
     if phase is Phase.ASLEEP:
         if status.last_failure:
             return f'{host} is off, and the last attempt to wake it failed. {sentence(status.last_failure)}'
+        if status.cause == 'external':
+            return f'{host} switched off unexpectedly. {sentence(status.power.text)}'.rstrip()
+        if status.cause == 'found':
+            return f'hostnap found {host} switched off. {sentence(status.power.text)}'.rstrip()
         if status.demands:      # the engine has not looked since
             return f'{host} is asleep, and is about to be woken.'
         since = f'{host} has been asleep since {when(status.since, now, zone)} ({span(now - status.since)})'
@@ -250,7 +254,7 @@ def _begin(status: Status, look: Look) -> Sheet:
         sheet.gap()
     old = not status.ticking or status.failing
     trouble = old or status.phase is Phase.UNKNOWN or \
-        (status.phase is Phase.ASLEEP and bool(status.last_failure))
+        (status.phase is Phase.ASLEEP and (bool(status.last_failure) or status.cause == 'external'))
     sheet.put(lead(status, look.zone), style='red' if trouble else 'strong')
     if status.problem:
         sheet.put(status.problem, style='red')

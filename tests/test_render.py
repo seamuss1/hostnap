@@ -131,6 +131,18 @@ class FirstSentence(unittest.TestCase):
         text = render.lead(asleep(last_failure='titan did not switch on'), UTC)
         self.assertIn('the last attempt to wake it failed. titan did not switch on.', text)
 
+    def test_external_and_found_off_are_not_called_sleep(self) -> None:
+        power = PowerStatus(Power.OFF, 'IPMI says the host is off.', 'ipmi', 0.0, ('ipmi',), ())
+        external = asleep(cause='external', power=power)
+        found = asleep(cause='found', power=power)
+        self.assertEqual(render.lead(external, UTC),
+                         'titan switched off unexpectedly. IPMI says the host is off.')
+        self.assertEqual(render.lead(found, UTC),
+                         'hostnap found titan switched off. IPMI says the host is off.')
+        coloured = Look(colour=True, zone=UTC)
+        self.assertTrue(render.status(external, coloured).startswith('\x1b[31m'))
+        self.assertTrue(render.status(found, coloured).startswith('\x1b[1m'))
+
     def test_a_sleep_that_somebody_has_just_ended_is_not_said_to_last(self) -> None:
         one = asleep(next_wake=NIGHTLY, demands=(Demand('d-1', 'cli:ada', 'a film', NOW, NOW + 60),))
         for text in (render.status(one, PLAIN), render.why(one, PLAIN)):

@@ -638,6 +638,30 @@ class Trouble(Case):
         # Its absence is the sign for a monitor, now that no alert gets out.
         self.assertFalse((self.folder / 'hostnap.prom').exists())
 
+    def test_a_broken_log_during_cancellation_does_not_stop_guest_recovery(self) -> None:
+        site = Site(self.folder)
+        site.prove()
+        daemon = site.daemon()
+        site.world.guests[4101].shutdown_s = 150.0
+        write_events = daemon._events.write
+        broken = threading.Event()
+
+        def write() -> None:
+            if daemon.app.engine.snapshot.phase is Phase.RESTORING:
+                broken.set()
+                raise BrokenPipeError('the log stream closed')
+            write_events()
+
+        with mock.patch.object(daemon._events, 'write', side_effect=write):
+            running = self.run_daemon(daemon)
+            until(lambda: not site.world.guests[4001].running, 'the first guest stopped')
+            running.demand()
+            until(broken.is_set, 'the broken log was used during recovery')
+            until(lambda: 'restored' in running.causes(), 'restored despite the broken log')
+            self.assertTrue(all(site.world.guests[vmid].running for vmid in GUESTS))
+            self.assertEqual(site.world.entries('host.shutdown'), [])
+            self.assertEqual(running.stop(), DONE)
+
     def test_a_file_for_the_monitor_that_cannot_be_written_is_no_mistake_of_hostnap(self) -> None:
         running = self.run_daemon(Site(self.folder).daemon(heartbeat_dir=self.folder / 'missing'))
         until(lambda: 'for your monitoring' in self.log, 'the warning')
@@ -938,6 +962,24 @@ class Files(Case):
         self.assertEqual(modes.pop('hostnap.prom'), 0o644)
         self.assertGreaterEqual(set(modes), {'hostnap.sqlite3', 'hostnapd.lock'})
         self.assertEqual(set(modes.values()), {0o600})
+
+    def test_the_public_heartbeat_contains_only_the_monitoring_fields(self) -> None:
+        daemon = Site(self.folder).daemon()
+        self.addCleanup(daemon.app.close)
+        private = 'private reason, claim note and failure'
+        snapshot = daemon.app.engine.snapshot
+        daemon.app.engine.snapshot = replace(
+            snapshot, cause=private, last_failure=private, power_text=private,
+            reasons=(Reason(Kind.IN_USE, 'claim:example', private, snapshot.at, True, None,
+                            {'note': private}),),
+            next_wake=NextWake(snapshot.at + 3600, private))
+        daemon._write_heartbeat()
+        path = self.folder / 'hostnap.prom'
+        pairs = [line.split() for line in path.read_text().splitlines() if not line.startswith('#')]
+        self.assertEqual({key for key, _ in pairs}, {
+            'hostnap_last_tick_timestamp_seconds', 'hostnap_asleep_on_purpose',
+            'hostnap_open_alerts', 'hostnap_next_wake_timestamp_seconds'})
+        self.assertNotIn(private, path.read_text())
 
     def test_the_heartbeat_is_replaced_as_a_whole_and_follows_no_link(self) -> None:
         path = self.folder / 'hostnap.prom'

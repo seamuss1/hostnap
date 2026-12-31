@@ -70,6 +70,12 @@ class Sleeping(EngineTest):
             [stopped] = lab.world.entries('guest.stopped', f'guest:{vmid}')
             self.assertGreaterEqual(shutdown.at, stopped.at)
 
+    def test_idle_drain_started_precedes_asleep(self) -> None:
+        lab = self.asleep()
+        events = [event for event in lab.events() if event.cause in ('drain-started', 'asleep')]
+        self.assertEqual([event.cause for event in events], ['drain-started', 'asleep'])
+        self.assertEqual(events[0].detail['cause'], 'idle')
+
     def test_the_other_way_to_ask_for_the_shutdown_is_the_bmc(self) -> None:
         lab = self.asleep(config(power='driver = "ipmi"\naddress = "192.0.2.21"\nuser = "hostnap"\n'
                                        'password_file = "/etc/hostnap/bmc"\nsoft_off = "bmc"'))
@@ -374,6 +380,19 @@ class Cancelling(EngineTest):
         lab.until(Phase.DRAINING, 2 * MINUTE)
         self.assertGreaterEqual(lab.world.now - restored_at, 20 * MINUTE)
 
+    def test_a_demand_reports_cancellation_before_guest_recovery(self) -> None:
+        lab = self.draining()
+        self.assertTrue(lab.run(MINUTE, lambda: not lab.world.guests[4001].running))
+        lab.demand()
+        self.assert_restored(lab)
+        causes = {'drain-started', 'drain-cancelled', 'guest-started', 'restored'}
+        story = [cause for cause in lab.causes() if cause in causes]
+        self.assertEqual(story[:2], ['drain-started', 'drain-cancelled'])
+        self.assertEqual(story[-1], 'restored')
+        self.assertTrue(story[2:-1])
+        self.assertEqual(set(story[2:-1]), {'guest-started'})
+        self.assertTrue(lab.engine.snapshot.ready)
+
     def test_a_job_that_interrupts_leaves_the_idle_time_but_not_at_once(self) -> None:
         lab = self.lab(config(idle='20m'))
         lab.until(Phase.DRAINING)
@@ -612,6 +631,18 @@ class Failing(EngineTest):
         lab.until(Phase.AWAKE)
         lab.until(Phase.DRAINING)
         self.assertLess(lab.world.now - failed, 14 * MINUTE)
+
+    def test_the_drain_failure_is_recorded_even_if_the_guest_cannot_be_restarted(self) -> None:
+        lab = self.lab()
+        lab.world.faults.add('pve POST */lxc/4101/status/shutdown', 'status', status=403)
+        lab.world.faults.add('pve POST */qemu/4001/status/start', 'status', status=403, times=None)
+        lab.until(Phase.RESTORING)
+        [aborted] = lab.events('drain-failed')
+        self.assertIn('shut down', aborted.text)
+        lab.until(Phase.AWAKE, 20 * MINUTE)
+        self.assertTrue(lab.events('guest-start-failed'))
+        self.assertEqual(lab.events('drain-failed'), [aborted])
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
 
     def test_a_guest_has_its_shutdown_time_and_margin_after_the_api_returns(self) -> None:
         lab = self.lab()
@@ -1723,6 +1754,34 @@ class Reasons(EngineTest):
         self.assertEqual(len(lab.events('hold-long')), 1)
         self.assertIn('a long job', lab.events('hold-long')[0].text)
 
+    def test_a_maintenance_pause_never_raises_hold_long(self) -> None:
+        lab = self.lab(config(check='5m', sleep=SLOWLY + '\nlease_alert = "10m"'))
+        lab.run(1)
+        lab.tx(lambda tx: holds.pause(tx, 'operator', 'maintenance'))
+        lab.run(30 * MINUTE)
+        self.assertEqual(lab.keys(), {'pause'})
+        self.assertEqual(lab.events('hold-long'), [])
+
+    def test_a_failed_tick_does_not_clear_the_hold_watch(self) -> None:
+        lab = self.lab(config(check='60s', sleep='lease_alert = "10m"'))
+        lab.run(1)
+        lab.tx(lambda tx: holds.acquire(tx, 'operator', 'maintenance', HOUR))
+        lab.run(8 * MINUTE)
+        self.assertEqual(lab.events('hold-long'), [])
+        observe = lab.engine._observe
+
+        def fail(op):
+            raise OSError('a read failed')
+
+        lab.engine._observe = fail
+        lab.run(MINUTE + 1)
+        self.assertEqual(len(lab.events('tick-failed')), 1)
+        self.assertEqual(lab.events('hold-long'), [])
+        lab.engine._observe = observe
+        lab.run(4 * MINUTE)
+        self.assertEqual(len(lab.events('hold-long')), 1)
+        self.assertFalse(any(event.detail.get('key') == 'hold-long' for event in lab.events('fault-cleared')))
+
     def test_the_guest_of_a_claim_is_no_use_of_its_own(self) -> None:
         for claimed, told in ((4002, 1), (4001, 0)):
             with self.subTest(claimed):
@@ -1762,6 +1821,16 @@ class Snapshots(EngineTest):
         lab.until(Phase.ASLEEP)
         self.assertEqual((lab.engine.snapshot.sleeps_today, lab.engine.snapshot.last_asleep is not None),
                          (1, True))
+
+    def test_successive_asleep_ticks_refresh_the_heartbeat_time(self) -> None:
+        lab = self.asleep()
+        before = lab.engine.snapshot
+        lab.run(2 * MINUTE)
+        after = lab.engine.snapshot
+        self.assertEqual(after.phase, Phase.ASLEEP)
+        self.assertGreater(after.at, before.at)
+        self.assertGreater(after.looked_at, before.looked_at)
+        self.assertEqual(self.asked(lab, 'host.on'), [])
 
     def test_every_step_has_words(self) -> None:
         lab = self.lab()

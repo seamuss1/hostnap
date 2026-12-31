@@ -69,7 +69,7 @@ class _Progress(Enum):
 @dataclass(frozen=True)
 class _Traffic:
     at: float           # monotonic
-    total: int | None
+    counters: tuple[int, int] | None  # netin and netout, in bytes
     rate: float | None          # bytes per second over the gap; None while unknown
     quiet_since: float | None
     uptime: int | None
@@ -357,7 +357,7 @@ class IdleStops:
             return 'its network traffic or a wake front says that it is in use.'
         if traffic.busy:
             return 'the last reading of its network traffic says nothing, so it may be in use.'
-        if traffic.total is None:
+        if traffic.counters is None:
             return 'Proxmox does not say how much network traffic it has, so it may be in use.'
         if traffic.quiet_since is None:
             return 'hostnap measures its network traffic first.'
@@ -379,21 +379,27 @@ class IdleStops:
         """It is quiet for as long as the traffic has been below the guest's limit, without a gap in
         the samples, without a sign that the guest began anew, and without a use through a front."""
         last = self._traffic.get(guest.vmid)
-        total = None if guest.netin is None or guest.netout is None else guest.netin + guest.netout
-        if last is None or last.total is None or total is None:
-            return _Traffic(mono, total, None, None, guest.uptime_s)
+        counters = None if guest.netin is None or guest.netout is None else (guest.netin, guest.netout)
+        if last is None or last.counters is None or counters is None:
+            return _Traffic(mono, counters, None, None, guest.uptime_s)
         passed_s = mono - last.at
-        moved = total - last.total
-        rate = moved / passed_s if passed_s > 0 else None
-        if _began_anew(guest, last):
-            return _Traffic(mono, total, None, None, guest.uptime_s, busy=True)
+        received = counters[0] - last.counters[0]
+        sent = counters[1] - last.counters[1]
+        if passed_s < 0 or received < 0 or sent < 0 or _uptime_fell(guest, last):
+            return _Traffic(mono, counters, None, None, guest.uptime_s, busy=True)
+        rate = (received + sent) / passed_s if passed_s else None
         if self._used_since(guest.vmid, last.at):
-            return _Traffic(mono, total, rate, None, guest.uptime_s, busy=True, used=True)
-        if moved > config.traffic_limit * passed_s:
-            return _Traffic(mono, total, rate, None, guest.uptime_s, busy=True, used=True)
+            return _Traffic(mono, counters, rate, None, guest.uptime_s, busy=True, used=True)
+        if rate is None:
+            if received or sent:
+                return _Traffic(mono, counters, None, None, guest.uptime_s, busy=True)
+            # A repeated look gives no new rate and adds no time to the known idle window.
+            return replace(last, rate=None, uptime=guest.uptime_s)
+        if rate > config.traffic_limit:
+            return _Traffic(mono, counters, rate, None, guest.uptime_s, busy=True, used=True)
         if passed_s > self._host.sleep.sample_max_age_s:
-            return _Traffic(mono, total, rate, None, guest.uptime_s, busy=True)
-        return _Traffic(mono, total, rate, last.at if last.quiet_since is None else last.quiet_since,
+            return _Traffic(mono, counters, rate, None, guest.uptime_s, busy=True)
+        return _Traffic(mono, counters, rate, last.at if last.quiet_since is None else last.quiet_since,
                         guest.uptime_s)
 
     def _in_backup(self, tx: Tx) -> frozenset[int] | None:
@@ -486,9 +492,5 @@ def _span(seconds: float) -> str:
     return f'{minutes / 60:.1f} hours'.replace('.0 ', ' ')
 
 
-def _began_anew(guest: GuestState, last: _Traffic) -> bool:
-    """Whether the guest was started again in between; its counters then began at zero."""
-    if guest.uptime_s is not None and last.uptime is not None and guest.uptime_s < last.uptime:
-        return True
-    return guest.netin is not None and guest.netout is not None and last.total is not None \
-        and guest.netin + guest.netout < last.total
+def _uptime_fell(guest: GuestState, last: _Traffic) -> bool:
+    return guest.uptime_s is not None and last.uptime is not None and guest.uptime_s < last.uptime

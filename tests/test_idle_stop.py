@@ -371,6 +371,7 @@ class ThePolicy(IdleCase):
         self.process.tick()
         self.assertEqual([(one.vmid, one.state, one.why) for one in self.process.part.idle],
                          [(DESKTOP, 'busy', 'hostnap measures its network traffic first.')])
+        self.assertIsNone(self.process.part.idle[0].rate)
         self.run_for(120)
         idle = self.process.part.idle[0]
         self.assertEqual((idle.vmid, idle.state, idle.why), (DESKTOP, 'idle', ''))
@@ -432,6 +433,40 @@ class ThePolicy(IdleCase):
 
 
 class TheClock(IdleCase):
+    def test_samples_at_the_same_time_give_no_rate(self) -> None:
+        self.process.tick()
+        self.world.advance(60)
+        look = self.process.look()
+        self.process.part.step(look)
+        quiet = self.process.part.idle[0].idle_s
+        self.assertGreater(quiet, 0)
+        self.process.part.step(look)
+        idle = self.process.part.idle[0]
+        self.assertEqual((idle.rate, idle.idle_s), (None, quiet))
+
+        assert look.view.guests is not None
+        guest = next(one for one in look.view.guests if one.vmid == DESKTOP)
+        assert guest.netin is not None
+        changed = replace(guest, netin=guest.netin + 1)
+        self.process.part.step(replace(look, view=replace(look.view, guests=(changed,))))
+        idle = self.process.part.idle[0]
+        self.assertEqual((idle.rate, idle.idle_s), (None, None))
+
+    def test_a_drop_in_either_counter_leaves_the_rate_unknown(self) -> None:
+        look = self.process.look()
+        assert look.view.guests is not None
+        guest = next(one for one in look.view.guests if one.vmid == DESKTOP)
+        baseline = replace(guest, netin=1000, netout=1000)
+        for netin, netout in ((999, 2000), (2000, 999), (10, 20)):
+            with self.subTest(netin=netin, netout=netout):
+                self.process.part.step(replace(look, view=replace(look.view, guests=(baseline,))))
+                sample = replace(guest, netin=netin, netout=netout)
+                self.process.part.step(replace(look, mono=look.mono + 60,
+                                               view=replace(look.view, guests=(sample,))))
+                idle = self.process.part.idle[0]
+                self.assertEqual((idle.rate, idle.idle_s), (None, None))
+                look = replace(look, mono=look.mono + 120)
+
     def test_a_guest_that_was_started_anew_resets_the_clock(self) -> None:
         self.run_for(300)
         guest = self.world.guests[DESKTOP]
@@ -440,6 +475,7 @@ class TheClock(IdleCase):
         self.world.start_guest(guest, PERSON)            # ...and starts it anew
         self.world.advance(60)
         self.process.tick()
+        self.assertIsNone(self.process.part.idle[0].rate)
         self.assertIn('says nothing, so it may be in use', self.why())
         self.run_for(350)
         self.assertEqual(self.asked('shutdown'), [])

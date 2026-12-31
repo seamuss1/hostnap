@@ -26,7 +26,7 @@ import unittest
 def tests(suite):
     for one in suite:
         yield from tests(one) if isinstance(one, unittest.TestSuite) else [one.id()]
-for name in ('days_crash', 'days_random', 'engine_crash', 'backup_crash'):
+for name in ('days_crash', 'days_random', 'engine_crash', 'backup_crash', 'answer_days'):
     for one in tests(unittest.defaultTestLoader.loadTestsFromName(f'tests.test_{name}')):
         print('python -m unittest', one)
 END

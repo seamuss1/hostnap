@@ -680,6 +680,29 @@ def notify_test(session: Session) -> Answer:
     return Answer('A test message was sent. Look whether it has arrived.', {'sent': True})
 
 
+# --- the claimed addresses ---------------------------------------------------------------------------
+
+def answer_status(session: Session) -> Answer:
+    found = session.client.status()
+    return Answer(render.answer(found.answer, session.look), to_json(found.answer))
+
+
+def answer_release(session: Session) -> Answer:
+    """Take every claimed address off the claim interface, with the service stopped or running."""
+    from .system import LinuxAnswerNet
+    config = load(session.options.config)
+    if not config.answer.addresses and config.answer.interface is None:
+        return Answer('hostnap is not answering for any address.', {'released': []})
+    net = LinuxAnswerNet(config.answer, session.outside.ports().runner)
+    before = sorted(net.addresses())
+    net.remove_all()
+    net.close()
+    text = 'Every claimed address is off the claim interface.'
+    if before:
+        text += f' Given back: {", ".join(before)}.'
+    return Answer(text, {'released': before})
+
+
 # --- setup and checks -----------------------------------------------------------------------------
 
 def setup(session: Session) -> Answer:
@@ -1040,6 +1063,7 @@ def build_parser(*, simulator: bool = True) -> argparse.ArgumentParser:
     _add_looking(commands)
     _add_switching(commands)
     _add_holding(commands)
+    _add_answering(commands)
     _add_owner(commands, simulator)
     return parser
 
@@ -1132,6 +1156,24 @@ def _add_holding(commands: _Commands) -> None:
     one.add_argument('window', metavar='WINDOW', help='its name in the configuration')
     one.add_argument('job', nargs='*', metavar='JOB', help='only these jobs (default: all)')
     _add_wait(one, 'the window has closed')
+
+
+def _add_answering(commands: _Commands) -> None:
+    answer = commands.group('answer', 'Look at the addresses hostnap answers for, and give them back',
+                            'hostnap answer status')
+    answer.add('status', answer_status, 'Show the addresses hostnap answers for and their state',
+               'hostnap answer status',
+               'While a machine is proven off, hostnap answers ARP for its address and the fronts '
+               'behind it answer in its place. It gives the address back before the owner comes '
+               'on, and before any guest that uses it is started.')
+    one = answer.add('release', answer_release, 'Give every claimed address back now',
+                     'sudo hostnap answer release',
+                     'This works while the service is stopped: it takes the addresses and their '
+                     'policy rules off the claim interface itself, which needs root. A running '
+                     'service does the same when it stops, and answers for the addresses again '
+                     'while it runs.',
+                     asks_daemon=False)
+    _add_config(one)
 
 
 def _add_owner(commands: _Commands, simulator: bool) -> None:

@@ -260,9 +260,10 @@ timeout = "12s"
     def test_a_front_acts_after_the_claims(self) -> None:
         """Otherwise it could start a guest on a card that a claim takes in the same tick. Idle stops
         come after the fronts: a guest that a front started in this tick is not looked at again in
-        this one."""
+        this one. The answerer comes last: its verdicts only describe what the other parts have
+        decided."""
         self.assertEqual([part.name for part in self.assemble(config()).engine._parts],
-                         ['probes', 'claims', 'backup', 'fronts', 'cluster-watch', 'idle-stops'])
+                         ['probes', 'claims', 'backup', 'fronts', 'cluster-watch', 'idle-stops', 'answer'])
 
     def test_the_parts_share_the_hook_runner_of_the_engine(self) -> None:
         """One hook program runs in one tick, in the whole of hostnap: the engine and the parts that

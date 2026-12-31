@@ -35,6 +35,7 @@ from typing import Protocol
 
 from . import __version__
 from .alerts import heartbeat
+from .answer import FRESH_S
 from .api import ApiServer, hide_ids
 from .config import Config, ConfigProblems, ControllerConfig, Problem, advice, file_problems, load
 from .engine import Snapshot
@@ -509,6 +510,7 @@ class Daemon:
             log.error('%s', app.store.problem)
         self._record('controller-started', f'hostnapd {__version__} has started.')
         app.fronts.start()      # before the first tick, which would find them out of service
+        app.answer.start()      # after the fronts: a claim that comes at once opens its listeners
         try:
             self._server.start()
         except OSError as error:
@@ -521,6 +523,11 @@ class Daemon:
         """Tell systemd how things are, and notice an engine that hangs."""
         if not self._pulse.beats:
             self._fail(f'The engine has not come back for {self.app.tick_limit_s:.0f} s.')
+            return
+        if self.app.answer.configured and not self.app.answer.fresh:
+            # A tick that never comes back means the answerer hangs; systemd starts a fresh one
+            # that reconciles whatever the last one left on the claim interface.
+            self._fail(f'The answerer has not ticked for more than {FRESH_S:g} s.')
             return
         news = set()
         if self._ticked:
@@ -550,7 +557,8 @@ class Daemon:
             event.set()
         self.app.engine.nudge()
         deadline = time.monotonic() + STOP_WAIT_S
-        for name, stop in (('API', self._server.stop), ('wake fronts', self.app.fronts.stop)):
+        for name, stop in (('API', self._server.stop), ('claim answers', self.app.answer.stop),
+                           ('wake fronts', self.app.fronts.stop)):
             try:
                 stop()
             except Exception as error:
@@ -657,10 +665,14 @@ class Daemon:
         return threading.Thread(target=guarded, name=name, daemon=True)
 
     def _thread_failed(self, failed: threading.ExceptHookArgs) -> None:
-        """For the threads of the fronts and the API. Those that serve one client may fail alone."""
+        """For the threads of the fronts, the answerer and the API. Those that serve one client may
+        fail alone."""
         name = failed.thread.name if failed.thread else 'unknown'
         place = where(failed.exc_value) if failed.exc_value else 'no details'
-        if name in {'api', *(f'front-{listener.name}' for listener in self.app.fronts.listeners)}:
+        fronts = self.app.fronts
+        known = {'api', 'answer-capture', 'answer-tick',
+                 *(f'front-{one.name}' for one in (*fronts.listeners, *fronts.claim_listeners()))}
+        if name in known:
             self._fail(f'The thread "{name}" has failed ({place}).')
         else:
             log.error('The thread "%s" has failed (%s).', name, place)

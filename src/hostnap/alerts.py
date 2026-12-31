@@ -63,6 +63,7 @@ HEADLINES = {
     'clock-waits': 'set times wait for the clock',
     'store-replaced': 'hostnap lost its records',
     'store-unwritable': 'hostnap cannot write to its disk',
+    'answer-failed': 'cannot answer for its addresses',
 }
 
 # Alerts that last, and the events that end them whatever their key. All of them also end with a

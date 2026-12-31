@@ -51,6 +51,7 @@ from .client import (
     API_VERSION,
     CLAIM_WAIT_S,
     AlertLine,
+    AnswerLine,
     BackupRun,
     BackupStatus,
     BackupWindow,
@@ -132,6 +133,20 @@ class FrontsLike(Protocol):
     def status(self) -> tuple[FrontStatus, ...]: ...
 
 
+class AnsweredStatus(Protocol):
+    """One address the answerer answers for, as ``answer.manager.ClaimStatus`` has it."""
+    address: str
+    scope: str
+    state: str
+    lease_left_s: float | None
+    problem: str
+    guest: int | None
+
+
+class AnswererLike(Protocol):
+    def status(self) -> tuple[AnsweredStatus, ...]: ...
+
+
 class IdleStopsLike(Protocol):
     @property
     def idle(self) -> tuple[GuestIdle, ...]: ...
@@ -176,6 +191,8 @@ class AppLike(Protocol):
     def backup(self) -> BackupLike: ...
     @property
     def fronts(self) -> FrontsLike: ...
+    @property
+    def answer(self) -> AnswererLike: ...
     @property
     def idle_stops(self) -> IdleStopsLike: ...
     @property
@@ -441,7 +458,8 @@ def build_status(app: AppLike, version: str, problem: str = '') -> Status:
         guests=tuple(GuestStatus(one.vmid, one.name, one.role, one.status) for one in seen.guests),
         idle_guests=tuple(_idle(one) for one in app.idle_stops.idle),
         demands=demands, leases=leases, claims=live, backup=backup,
-        fronts=tuple(_front(one) for one in app.fronts.status()), alerts=alerts,
+        fronts=tuple(_front(one) for one in app.fronts.status()),
+        answer=tuple(_answer_line(one) for one in app.answer.status()), alerts=alerts,
         virtual_sleep=virtual_sleep, last_failure=seen.last_failure, last_asleep=seen.last_asleep,
         last_awake=seen.last_awake, sleeps_today=seen.sleeps_today,
         sleep_request=None if seen.sleep_request is None else _sleep_request(seen.sleep_request),
@@ -487,6 +505,10 @@ def _front(one: FrontStatus) -> FrontLine:
     return FrontLine(one.name, one.kind, tuple(one.listen), one.ok, one.problem,
                      None if one.state is None else one.state.value, one.text, one.open, one.waiting,
                      dict(one.ignored), one.last_ignored)
+
+
+def _answer_line(one: AnsweredStatus) -> AnswerLine:
+    return AnswerLine(one.address, one.scope, one.state, one.lease_left_s, one.problem, one.guest)
 
 
 def _window(one: Window) -> BackupWindow:

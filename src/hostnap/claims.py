@@ -53,7 +53,7 @@ from .model import (
     Role,
     Unavailable,
 )
-from .parts import Look
+from .parts import GuestAnswer, Look
 from .pve import PveClient, PveView, Rejected
 from .store import FINAL_CLAIMS, Store, StoreError, Tx, decode, encode
 
@@ -568,15 +568,17 @@ class Claims:
 
     def __init__(self, store: Store, pve: PveClient, host: HostConfig, backup: BackupConfig,
                  visited: Callable[[int], bool] = lambda vmid: False,
-                 hooks: HookRunner | None = None) -> None:
+                 hooks: HookRunner | None = None, answer: GuestAnswer | None = None) -> None:
         """``visited``: is a connection open to this guest through a wake front? One that is silent
         does not show in the guest's traffic. ``hooks``: the owner's own programs at the fixed
-        moments; without them the claim starts and stops without asking."""
+        moments; without them the claim starts and stops without asking. ``answer``: the
+        answerer's start gate for guests whose address is claimed."""
         self._store = store
         self._pve = pve
         self._host = host
         self._visited = visited
         self._hooks = hooks
+        self._answer = answer
         self._limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)
         self._guests_of_jobs = guests_of_jobs(backup)
         self._asked: dict[tuple[str, str], _Asked] = {}     # (claim, 'start:4001')
@@ -994,10 +996,16 @@ class Claims:
                 return _Progress.ACTED, verdict.reason      # as a request that Proxmox refused
             if not isinstance(verdict, HookPassed) or verdict.ran:
                 return _Progress.SOON, ''                   # one program ran: the start is next tick
+        if self._answer is not None and not self._answer.before_start(guest.vmid):
+            # The claimed address is still on the interface: the start waits for the next tick.
+            return _Progress.SOON, ''
         upid = None
         try:
             upid = self._pve.start_guest(guest.vmid, guest.type)
         except Rejected as error:
+            if self._answer is not None:
+                # A start Proxmox refused certainly failed: the hold may lift for newer evidence.
+                self._answer.finish_start(guest.vmid, True)
             return _Progress.ACTED, str(error)
         except Unavailable as error:
             if not error.sent:

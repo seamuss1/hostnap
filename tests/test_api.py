@@ -24,6 +24,7 @@ from unittest import mock
 
 from hostnap import claims, holds
 from hostnap.alerts import Alerts
+from hostnap.answer.manager import ClaimStatus
 from hostnap.api import ApiLimits, ApiServer, NetworkDoor, Place, Route, Shares, build_status, hide_ids
 from hostnap.backup import BackupWindow
 from hostnap.claims import ClaimRequest
@@ -189,6 +190,13 @@ class Fronts:
         )
 
 
+class Answering:
+    """The answerer, as the API sees it: one address of a sleeping machine, answered for."""
+
+    def status(self) -> tuple[ClaimStatus, ...]:
+        return (ClaimStatus('192.0.2.41', 'guest', 'held', 4.0, '', 4001),)
+
+
 class IdleStops:
     idle = (IdleGuest(4002, 'desktop', 900.0, 720.0, 900.0, 'idle', ''),)
 
@@ -227,6 +235,7 @@ class Lab:
         self.probes = Probes()
         self.backup = BackupWindow(config.backup, self.store, self.clock, None, None)  # type: ignore[arg-type]
         self.fronts = Fronts()
+        self.answer = Answering()
         self.idle_stops = IdleStops()
         self.notifier = Notifier()
         self.alerts = Alerts(self.store, self.notifier, 'titan')
@@ -1332,6 +1341,7 @@ class LookingTest(ServerCase):
                 'claims',
                 'backup',
                 'fronts',
+                'answer',
                 'alerts',
                 'virtual_sleep',
                 'last_failure',
@@ -1377,6 +1387,7 @@ class LookingTest(ServerCase):
                 'ignored',
                 'last_ignored',
             },
+            'answer': {'address', 'scope', 'state', 'lease_left_s', 'problem', 'guest'},
         }
         for name, keys in rows.items():
             self.assertEqual(set(status[name][0]), keys, name)

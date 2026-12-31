@@ -21,6 +21,9 @@ RestartSec=10
 # that ended badly, and "restart" because the timer is still busy with the try that has just failed.
 RestartPreventExitStatus=2
 ExecStopPost=+/bin/sh -c '[ "$EXIT_STATUS" != 2 ] || systemctl --no-block restart hostnapd-retry.timer'
+# A stop gives the claimed addresses back at once, so clients see the machine asleep right away
+# instead of waiting for the leases of the addresses to end.
+ExecStopPost=-+/usr/bin/hostnap answer release
 # The daemon answers every 10 seconds. It watches the engine itself, with a limit that fits the
 # configuration, so this only has to notice that the whole process hangs.
 WatchdogSec=60
@@ -40,8 +43,10 @@ UMask=0077
 # --- rights ---
 # Ports below 1024 for wake fronts (80, 443, 9), and ping. Ping needs a right of its own in many
 # containers, and without ping hostnap could never be sure that the host is off.
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+# CAP_NET_ADMIN adds and removes the claimed addresses; CAP_NET_RAW sends and reads the frames of
+# the answerer. Without them the answerer stays away and says so.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN
 NoNewPrivileges=yes
 
 # --- what the service, your check and your notification command can see and change ---
@@ -61,7 +66,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
 
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# AF_PACKET is the socket of the answerer: it sends the ARP replies of a claimed address and
+# reads the frames that end a claim.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

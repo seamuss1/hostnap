@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from dataclasses import is_dataclass, replace
 from pathlib import Path
+from typing import ClassVar
 from urllib.parse import urlsplit
 
 from hostnap import config as config_module
@@ -141,6 +142,12 @@ def link(*addresses, card='00:00:5E:00:53:05', kind='ether'):
                           for address in addresses]}
 
 
+def iface(name, card, *, up=True):
+    """One row of what "ip -j link show" says about one interface."""
+    return {'ifname': name, 'address': card,
+            'flags': ['BROADCAST', 'LOWER_UP', 'UP'] if up else ['BROADCAST', 'MULTICAST']}
+
+
 class Lab:
     """The simulated lab with a controller around it: what its own programs print, and the few
     answers of Proxmox that the simulator does not know. Tests change the attributes."""
@@ -154,6 +161,8 @@ class Lab:
                               for grant in grants('titan', Dumps((4001,), ('backup1',)))}
         self.links = [link('127.0.0.1/8', '::1/128', card='00:00:00:00:00:00', kind='loopback'),
                       link('192.0.2.5/24')]
+        self.ifaces = []          # the rows that "ip -j link show" gives
+        self.rules = ''           # the rules that "ip rule show" gives; empty means none
         self.neighbours = {TITAN: HOST_CARD.upper(), '192.0.2.51': NAS_CARD}
         self.gateways = ['192.0.2.1']
         self.files = {'/etc/resolv.conf': 'search example.net\nnameserver 192.0.2.1\n',
@@ -193,6 +202,10 @@ class Lab:
     def _ip(self, argv):
         if argv[2] == 'address':
             return json.dumps(self.links)
+        if argv[2] == 'link':
+            return json.dumps(self.ifaces)
+        if argv[1] == 'rule':
+            return self.rules
         if argv[2] == 'neigh':
             return json.dumps([{'dst': address, 'lladdr': card} for address, card in self.neighbours.items()]
                               + [{'dst': '192.0.2.77', 'state': ['FAILED']}])
@@ -1079,6 +1092,143 @@ class Access(Case):
         self.lab.sockets.append('nonsense')
         found = look_at_controller(self.lab.simulation.runner).listeners
         self.assertEqual(found, {Listener('tcp', '', 22), Listener('udp', '127.0.0.53', 53)})
+
+
+class Answering(Case):
+    """The table [answer]. Each test runs the answering check alone, so that a test sees the
+    findings of this check only; the lab says what the machine shows."""
+    ANSWER = '''
+[answer]
+interface = "end0"
+management = "end1"
+lan_cidr = "192.0.2.0/24"
+
+[[answer.address]]
+address = "192.0.2.41"
+'''
+    CLAIM_CARD, MANAGEMENT_CARD = '00:00:5E:00:53:07', '00:00:5E:00:53:08'
+    KERNEL: ClassVar[dict[str, str]] = {
+        '/proc/sys/net/ipv4/conf/all/arp_ignore': '1\n',
+        '/proc/sys/net/ipv4/conf/all/arp_announce': '0\n',
+        '/proc/sys/net/ipv4/conf/all/rp_filter': '0\n',
+        '/proc/sys/net/ipv4/conf/end0/arp_ignore': '8\n',
+        '/proc/sys/net/ipv4/conf/end0/arp_announce': '2\n',
+        '/proc/sys/net/ipv4/conf/end0/rp_filter': '2\n',
+        '/proc/sys/net/ipv4/conf/end1/arp_ignore': '1\n',
+        '/proc/sys/net/ipv4/conf/end1/arp_announce': '2\n'}
+
+    def setUp(self):
+        super().setUp()
+        self.lab.ifaces = [iface('end0', self.CLAIM_CARD), iface('end1', self.MANAGEMENT_CARD)]
+        self.lab.files.update(self.KERNEL)
+        self.lab.service['AmbientCapabilities'] = 'cap_net_admin cap_net_raw'
+        self.lab.service['ExecStopPost'] = '-+/usr/bin/hostnap answer release'
+
+    def look(self, text=CONFIG + ANSWER):
+        """What the answering check says about the lab, which the test has made."""
+        exam = doctor._Examination(self.config(text), self.lab.ports(), ('bmc',))
+        return Checkup('titan', 0.0, tuple(exam.answering()))
+
+    def test_a_clean_machine_passes_with_one_finding(self):
+        found = self.look()
+        self.assertEqual([(one.key, one.level) for one in found.findings], [('answer', PASS)])
+        self.assertIn('end0', found.findings[0].text)
+
+    def test_without_an_address_no_program_runs(self):
+        exam = doctor._Examination(self.config(), self.lab.ports(), ('bmc',))
+        began = len(self.lab.simulation.runner.started)
+        found = list(exam.answering())
+        self.assertEqual(self.lab.simulation.runner.started[began:], [])
+        self.assertEqual([(one.key, one.level) for one in found], [('answer', PASS)])
+
+    def test_a_missing_ip_program_fails(self):
+        self.lab.missing_programs = {'ip'}
+        self.expect(self.look(), 'answer:ip', FAIL, 'iproute2')
+
+    def test_a_missing_claim_interface_fails(self):
+        self.lab.ifaces = [iface('end1', self.MANAGEMENT_CARD)]
+        self.expect(self.look(), 'answer:interface', FAIL, 'end0', 'does not exist')
+
+    def test_a_claim_interface_that_is_down_fails(self):
+        self.lab.ifaces = [iface('end0', self.CLAIM_CARD, up=False), iface('end1', self.MANAGEMENT_CARD)]
+        self.expect(self.look(), 'answer:interface', FAIL, 'end0', 'is down')
+
+    def test_a_missing_management_interface_fails(self):
+        self.lab.ifaces = [iface('end0', self.CLAIM_CARD)]
+        for path in list(self.lab.files):        # a missing interface has no kernel settings
+            if '/end1/' in path:
+                del self.lab.files[path]
+        found = self.look()
+        self.expect(found, 'answer:mac', FAIL, 'end1', 'does not exist')
+        said = [one for one in found.findings if one.level is FAIL]
+        self.assertEqual(len(said), 1, said)        # and not once more for each of its settings
+
+    def test_a_management_interface_that_is_down_fails(self):
+        self.lab.ifaces = [iface('end0', self.CLAIM_CARD), iface('end1', self.MANAGEMENT_CARD, up=False)]
+        self.expect(self.look(), 'answer:management', FAIL, 'end1', 'is down')
+
+    def test_one_card_address_on_both_interfaces_fails(self):
+        self.lab.ifaces = [iface('end0', self.CLAIM_CARD), iface('end1', self.CLAIM_CARD)]
+        self.expect(self.look(), 'answer:mac', FAIL, 'same card')
+
+    def test_an_arp_ignore_of_2_on_the_claim_interface_is_named(self):
+        self.lab.files['/proc/sys/net/ipv4/conf/end0/arp_ignore'] = '2\n'
+        self.expect(self.look(), 'answer:sysctl', FAIL,
+                    'net.ipv4.conf.end0.arp_ignore is in effect 2 and must be 8')
+
+    def test_an_arp_ignore_of_8_on_the_management_interface_is_named(self):
+        self.lab.files['/proc/sys/net/ipv4/conf/end1/arp_ignore'] = '8\n'
+        self.expect(self.look(), 'answer:sysctl', FAIL,
+                    'net.ipv4.conf.end1.arp_ignore is in effect 8 and must be 1 or 2')
+
+    def test_an_arp_announce_of_1_on_the_management_interface_is_named(self):
+        self.lab.files['/proc/sys/net/ipv4/conf/end1/arp_announce'] = '1\n'
+        self.expect(self.look(), 'answer:sysctl', FAIL,
+                    'net.ipv4.conf.end1.arp_announce is in effect 1 and must be 2')
+
+    def test_an_rp_filter_of_1_on_the_claim_interface_is_named(self):
+        self.lab.files['/proc/sys/net/ipv4/conf/end0/rp_filter'] = '1\n'
+        self.expect(self.look(), 'answer:sysctl', FAIL,
+                    'net.ipv4.conf.end0.rp_filter is in effect 1 and must be 0 or 2')
+
+    def test_the_larger_of_all_and_the_device_counts(self):
+        self.lab.files['/proc/sys/net/ipv4/conf/all/rp_filter'] = '1\n'
+        self.lab.files['/proc/sys/net/ipv4/conf/end0/rp_filter'] = '2\n'
+        self.expect(self.look(), 'answer', PASS, 'end0')
+        self.lab.files['/proc/sys/net/ipv4/conf/all/arp_announce'] = '2\n'
+        self.lab.files['/proc/sys/net/ipv4/conf/end0/arp_announce'] = '0\n'
+        self.expect(self.look(), 'answer', PASS, 'end0')
+
+    def test_a_setting_that_cannot_be_read_fails(self):
+        del self.lab.files['/proc/sys/net/ipv4/conf/end0/arp_announce']
+        self.expect(self.look(), 'answer:sysctl', FAIL, 'net.ipv4.conf.end0.arp_announce cannot be read')
+        self.lab.files['/proc/sys/net/ipv4/conf/end0/arp_announce'] = '2\n'
+        del self.lab.files['/proc/sys/net/ipv4/conf/all/arp_ignore']
+        self.expect(self.look(), 'answer:sysctl', FAIL, 'net.ipv4.conf.end0.arp_ignore cannot be read')
+
+    def test_missing_rights_fail(self):
+        self.lab.service['AmbientCapabilities'] = ''
+        self.expect(self.look(), 'answer:rights', FAIL, 'CAP_NET_ADMIN', 'CAP_NET_RAW')
+
+    def test_rules_already_in_the_table_warn(self):
+        self.lab.rules = '100:\tfrom 192.0.2.41/32 lookup 2070\n'
+        self.expect(self.look(), 'answer:table', WARN, '2070', 'holds rules already')
+
+    def test_a_missing_stop_hook_warns(self):
+        self.lab.service.pop('ExecStopPost')
+        self.expect(self.look(), 'answer:hook', WARN, 'stop hook', 'answer release')
+
+    def test_the_check_runs_no_program_that_changes_anything(self):
+        exam = doctor._Examination(self.config(CONFIG + self.ANSWER), self.lab.ports(), ('bmc',))
+        began = len(self.lab.simulation.runner.started)
+        self.assertTrue(list(exam.answering()))
+        ran = [tuple(run.argv) for run in self.lab.simulation.runner.started[began:]]
+        self.assertTrue(ran)
+        for argv in ran:
+            self.assertTrue(argv[:4] == ('ip', '-j', 'link', 'show')
+                            or (argv[0] == 'cat' and argv[1].startswith('/proc/sys/net/ipv4/conf/'))
+                            or argv[:3] == ('ip', 'rule', 'show')
+                            or argv[:2] == ('systemctl', 'show'), argv)
 
 
 class GoesDark(Case):

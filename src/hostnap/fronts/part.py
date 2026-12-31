@@ -6,7 +6,9 @@ the host at the same moment.
 """
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Protocol
 
@@ -15,7 +17,7 @@ from ..config import FrontConfig, HostConfig, HttpFront, TcpFront, WolFront, Wol
 from ..holds import WakeLimits
 from ..hooks import HookFailed, HookPassed, HookRunner
 from ..model import Blocker, GuestState, HookMoment, HostnapError, Kind, Refused, Unavailable
-from ..parts import Look
+from ..parts import GuestAnswer, Look
 from ..ports import Clock
 from ..store import FINAL_CLAIMS, Store, Tx, decode
 from .http import HttpListener
@@ -39,6 +41,17 @@ class GuestStarter(Protocol):
         """Returns a task, or None if the guest runs already."""
 
 
+@dataclass
+class _Built:
+    """One front as it was built: its listener, and the service and desk it shares with any
+    listener that answers on a claimed address."""
+    front: FrontConfig
+    listener: Listener
+    rules: HeaderRules
+    desk: Desk | None = None
+    service: Service | None = None
+
+
 class Fronts:
     """The engine's part for the fronts, and the daemon's handle on their threads."""
     name = 'fronts'
@@ -46,36 +59,41 @@ class Fronts:
     def __init__(self, fronts: Sequence[FrontConfig], host: HostConfig, store: Store, clock: Clock,
                  starter: GuestStarter, nudge: Callable[[], None], *,
                  rules: Mapping[str, HeaderRules] | None = None, limits: Limits = _LIMITS,
-                 hooks: HookRunner | None = None) -> None:
+                 hooks: HookRunner | None = None, answer: GuestAnswer | None = None) -> None:
         """``nudge`` asks the engine for a tick now. ``rules`` maps the name of an HTTP front to
         what its service is told about clients; the default suits clients that connect directly.
         ``hooks``: the owner's own programs at the fixed moments; without them the guest is
-        started without asking."""
+        started without asking. ``answer``: the answerer's start gate for claimed addresses."""
         self._host = host
         self._store = store
         self._clock = clock
         self._nudge = nudge
         self._limits = limits
+        self._answer = answer
         self._look: Look | None = None
         self._previous_mono = clock.monotonic()
         times: dict[int, float] = {}
         for front in fronts:
             if front.guest is not None and front.claim_s:
                 times.setdefault(front.guest, front.claim_s)     # the first front that names a time wins
-        self._starts = _GuestStarts(host, store, starter, hooks, times)
+        self._starts = _GuestStarts(host, store, starter, hooks, times, answer)
         self._guests = tuple(dict.fromkeys(front.guest for front in fronts if front.guest is not None))
-        self.listeners = tuple(self._build(front, (rules or {}).get(front.name, HeaderRules()))
-                               for front in fronts)
+        self._claims: tuple[tuple[str, Listener], ...] = ()
+        self._built = tuple(self._build(front, (rules or {}).get(front.name, HeaderRules()))
+                            for front in fronts)
+        self.listeners = tuple(built.listener for built in self._built)
+        self._started = False
 
-    def _build(self, front: FrontConfig, rules: HeaderRules) -> Listener:
+    def _build(self, front: FrontConfig, rules: HeaderRules) -> _Built:
         wake = self._host.wake
         desk = Desk(front.name, front.guest, self._store, self._clock, self._limits,
                     WakeLimits(wake.linger_s, wake.cooldown_s, wake.automatic_per_day), self._nudge)
         shared = (self._store, self._clock, self._limits)
         if isinstance(front, WolFront):
             power = self._host.power
-            return WolListener(front, desk, *shared,
-                               host_mac=power.mac if isinstance(power, WolPower) else '')
+            return _Built(front, WolListener(front, desk, *shared,
+                                             host_mac=power.mac if isinstance(power, WolPower) else ''),
+                          rules)
         if isinstance(front, HttpFront):
             probe = partial(http_is_ready, front.target, front.ready_path, self._clock, self._limits)
         elif isinstance(front, TcpFront):
@@ -83,29 +101,86 @@ class Fronts:
         else:
             raise TypeError(f'{type(front).__name__} is not a kind of front')
         service = Service(desk, front.target, probe, front.wait_s, self._host.name, *shared,
-                          lambda: self._look)
-        if isinstance(front, HttpFront):
-            return HttpListener(front, service, *shared, rules)
-        return TcpListener(front, service, *shared)
+                          lambda: self._look, partial(self._answers_on, front.target.host))
+        listener = (HttpListener(front, service, *shared, rules) if isinstance(front, HttpFront)
+                    else TcpListener(front, service, *shared))
+        return _Built(front, listener, rules, desk, service)
 
     def start(self) -> None:
         """Never raises for a front that cannot listen; ``status`` says so, and it tries again."""
-        for listener in self.listeners:
+        self._started = True
+        for listener in (*self.listeners, *self.claim_listeners()):
             listener.start()
 
     def stop(self) -> None:
         """Ends every connection and waits for the threads."""
+        self._started = False
+        claims, self._claims = self._claims, ()
+        for _, listener in claims:
+            listener.stop()
         for listener in self.listeners:
             listener.stop()
 
+    # -- answering on a claimed address ----------------------------------------------------------
+
+    def bind_address(self, address: str) -> None:
+        """Open every front that targets this address on the address itself, on the port of the
+        target: a client that uses the machine's own address finds the front where the service
+        was. The listener shares the front's service, desk and allow list, so one demand serves
+        both. Raises when a listener cannot open, and then none stays open."""
+        self.unbind_address(address)
+        opened: list[Listener] = []
+        try:
+            for built in self._built:
+                front = built.front
+                if not isinstance(front, TcpFront | HttpFront) or front.target.host != address:
+                    continue
+                shared = (self._store, self._clock, self._limits)
+                service = built.service
+                assert service is not None
+                named = f'{front.name}-{address}'
+                there = dataclasses.replace(front, name=named, listen=front.target)
+                claim: Listener = (HttpListener(there, service, *shared, built.rules)
+                                   if isinstance(there, HttpFront) else TcpListener(there, service, *shared))
+                opened.append(claim)
+                if self._started:
+                    claim.start()
+                    if claim.problem:
+                        raise HostnapError(f'The front "{front.name}" cannot listen on the claimed '
+                                           f'address {address}: {claim.problem}')
+        except BaseException:
+            for claim in opened:
+                claim.stop()
+            raise
+        self._claims = (*self._claims, *((address, claim) for claim in opened))
+
+    def unbind_address(self, address: str) -> None:
+        """Close the listeners that answer on this address. Closing cuts every connection they
+        have accepted: after the release "the owner is off" may no longer be true."""
+        gone = [claim for one, claim in self._claims if one == address]
+        for claim in gone:
+            claim.stop()
+        self._claims = tuple((one, claim) for one, claim in self._claims if one != address)
+
+    def _answers_on(self, address: str) -> bool:
+        return any(one == address for one, _ in self._claims)
+
+    def claim_listeners(self) -> tuple[Listener, ...]:
+        """The listeners that answer on claimed addresses. They count as use, exactly like a
+        visit on the controller address."""
+        return tuple(claim for _, claim in self._claims)
+
+    def _all(self) -> tuple[Listener, ...]:
+        return (*self.listeners, *self.claim_listeners())
+
     def status(self) -> tuple[FrontStatus, ...]:
-        return tuple(listener.status() for listener in self.listeners)
+        return tuple(listener.status() for listener in self._all())
 
     def is_visited(self, vmid: int) -> bool:
         """Is a connection open to this guest, even one that is silent? Then nobody else may take the guest
         away. May be called from any thread."""
         return any(listener.relay.guest == vmid and listener.visits()
-                   for listener in self.listeners if isinstance(listener, RelayListener))
+                   for listener in self._all() if isinstance(listener, RelayListener))
 
     def used_since(self, vmid: int, moment: float) -> bool:
         """Was a front that names this guest used after this moment of the monotonic clock, or is a
@@ -113,7 +188,7 @@ class Fronts:
         pages are small and the connection has gone again. May be called from any thread."""
         return self.is_visited(vmid) or any(
             listener.relay.guest == vmid and listener.used_since(moment)
-            for listener in self.listeners if isinstance(listener, RelayListener))
+            for listener in self._all() if isinstance(listener, RelayListener))
 
     # -- the engine's part --
 
@@ -123,7 +198,7 @@ class Fronts:
             self._previous_mono = self._look.mono if self._look else self._previous_mono
             self._look = look
         found = []
-        for listener in self.listeners:
+        for listener in self._all():
             if listener.problem:
                 found.append(Blocker(Kind.FAULT, f'front-down:{listener.name}',
                                      f'The front "{listener.name}" is out of service. {listener.problem}'))
@@ -164,11 +239,13 @@ class _GuestStarts:
     survives a crash and never outlives the interest in it."""
 
     def __init__(self, host: HostConfig, store: Store, starter: GuestStarter,
-                 hooks: HookRunner | None = None, claim_times: Mapping[int, float] | None = None) -> None:
+                 hooks: HookRunner | None = None, claim_times: Mapping[int, float] | None = None,
+                 answer: GuestAnswer | None = None) -> None:
         self._host = host
         self._store = store
         self._starter = starter
         self._hooks = hooks
+        self._answer = answer
         self._claim_times = claim_times or {}
         self._sent_at: dict[int, float] = {}      # monotonic, only to leave a start some time
 
@@ -222,6 +299,10 @@ class _GuestStarts:
             starts = wish.get('starts', 0)
         if (hooked := self._before_start(vmid, starts, look.mono)) is not None:
             return hooked
+        if self._answer is not None and not self._answer.before_start(vmid):
+            # The claimed address is still on the interface: the start is withheld, the next look
+            # tries again, and it does not count as one of the guest's starts.
+            return False, True
         with self._store.tx() as tx:
             wish = tx.get(guest_key(vmid), {})
             if not self._is_open(tx, vmid, wish, guest):
@@ -288,6 +369,9 @@ class _GuestStarts:
         except Unavailable:
             pass          # it may have arrived; the next looks tell, and a start may be repeated
         except HostnapError as error:
+            if self._answer is not None:
+                # A start Proxmox refused certainly failed: the hold may lift for newer evidence.
+                self._answer.finish_start(guest.vmid, True)
             with self._store.tx() as tx:
                 wish = tx.get(guest_key(guest.vmid))
                 if wish:

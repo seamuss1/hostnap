@@ -1,2 +1,3 @@
 examples/*.toml
 packaging/hostnapd-lxc.conf
+packaging/60-hostnap-answer.conf

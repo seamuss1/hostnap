@@ -29,7 +29,31 @@ jobs:
       - name: Build the container that the tests run in
         run: docker build --quiet --file tests/dev.Dockerfile --build-arg "PYTHON=${{ matrix.python }}" --tag hostnap-dev .
       - name: Run all tests
-        run: docker run --rm --volume "$PWD:/repo:ro" hostnap-dev sh -c 'python -m unittest tests/test_*.py'
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" hostnap-dev
+          sh -c 'python -m unittest $(ls tests/test_*.py | grep -v netns)'
+
+  answer-netns:
+    name: Answering for real, in network namespaces
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the container the netns tests run in
+        run: |
+          docker build --quiet --tag hostnap-netns -f - . <<'EOF'
+          FROM python:3.13-slim
+          RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends iproute2 >/dev/null \
+           && rm -rf /var/lib/apt/lists/*
+          ENV PYTHONPATH=/repo/src
+          WORKDIR /repo
+          EOF
+      - name: The answerer against a real kernel
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --privileged --env HOSTNAP_NETNS=1
+          hostnap-netns python -m unittest tests/test_answer_netns.py --verbose
 
   style:
     name: Style, types, addresses and secrets

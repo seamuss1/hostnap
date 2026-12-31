@@ -6,7 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..ports import Clock, Network, Notifier, Runner, Transport
+from ..ports import AnswerNet, Clock, Network, Notifier, Runner, Transport
+from .answer import SimAnswerNet
 from .ipmi import SimRunner
 from .plug import PlugApi, PlugTransport
 from .pve import PveApi, PveTransport, Token
@@ -65,6 +66,7 @@ class SimPorts:
     runner: Runner
     network: Network
     notifier: Notifier
+    answer: AnswerNet | None = None
 
 
 @dataclass
@@ -78,10 +80,12 @@ class Simulation:
     runner: SimRunner
     network: SimNetwork
     notifier: SimNotifier
+    answer: SimAnswerNet
 
     def ports(self) -> SimPorts:
         return SimPorts(self.clock, PveTransport(self.pve), RedfishTransport(self.redfish),
-                        PlugTransport(self.plug), self.runner, self.network, self.notifier)
+                        PlugTransport(self.plug), self.runner, self.network, self.notifier,
+                        answer=self.answer)
 
 
 def simulate(world: World, *, member: str | None = None, tokens: list[Token] | None = None,
@@ -90,4 +94,5 @@ def simulate(world: World, *, member: str | None = None, tokens: list[Token] | N
     host itself when that stands alone."""
     asked = member or (world.peers[0].name if world.peers else world.host.name)
     return Simulation(world, SimClock(world), PveApi(world, asked, tokens=tokens, release=release),
-                      RedfishApi(world), PlugApi(world), SimRunner(world), SimNetwork(world), SimNotifier())
+                      RedfishApi(world), PlugApi(world), SimRunner(world), SimNetwork(world),
+                      SimNotifier(), SimAnswerNet(world))

@@ -205,7 +205,8 @@ class NoWayAround(unittest.TestCase):
             found = {type(one).__name__ for one in reachable(lab.app)}
             leaks = found & {kind.__name__ for kind in raw}
         self.assertEqual(leaks, set())
-        self.assertLessEqual({'_Clock', '_Runner', '_Transport', '_Network', '_Notifier'}, found)
+        self.assertLessEqual({'_Clock', '_Runner', '_Transport', '_Network', '_Notifier',
+                              '_AnswerNet'}, found)
         # And the search would find one.
         ports = simulate(small_lab()).ports()
         self.assertIn('SimClock', {type(one).__name__ for one in reachable(lambda: ports)})
@@ -214,7 +215,8 @@ class NoWayAround(unittest.TestCase):
 def reachable(start: object) -> list[object]:
     """Everything that an object can get at through its own attributes, closures and containers. What
     is behind a guard is out of reach."""
-    guards = (crash._Clock, crash._Transport, crash._Runner, crash._Network, crash._Notifier, Lifeline)
+    guards = (crash._Clock, crash._Transport, crash._Runner, crash._Network, crash._Notifier,
+              crash._AnswerNet, Lifeline)
     found: dict[int, object] = {}
     waiting = [start]
     while waiting:

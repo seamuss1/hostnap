@@ -162,6 +162,19 @@ class AlertLine:
 
 
 @dataclass(frozen=True)
+class AnswerLine:
+    """One address hostnap answers for while its owner is off. ``state``: 'idle', 'probing',
+    'waiting', 'held' or 'backoff'. ``lease_left_s``: how much of the lease is left, None when the
+    address is not on the interface. ``guest``: whose address it is; None: the host's own."""
+    address: str
+    scope: str                    # 'host' or 'guest'
+    state: str
+    lease_left_s: float | None
+    problem: str
+    guest: int | None = None
+
+
+@dataclass(frozen=True)
 class SleepStatus:
     """The last "sleep now". ``state``: 'waiting', 'running', 'done', 'refused', 'expired' or
     'cancelled'."""
@@ -265,6 +278,7 @@ class Status:
     claims: tuple[ClaimStatus, ...]
     backup: BackupStatus
     fronts: tuple[FrontLine, ...]
+    answer: tuple[AnswerLine, ...] = ()      # the addresses answered for; older daemons send none
     alerts: tuple[AlertLine, ...]
     virtual_sleep: float | None     # in observe mode: since when the host would have been asleep
     last_failure: str               # of the present or last operation; kept until one succeeds

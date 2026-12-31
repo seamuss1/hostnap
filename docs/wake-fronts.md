@@ -253,6 +253,119 @@ keeps running, or is started again if it had already stopped.
 `claim` needs `guest`, and a `[[host.gpu]]` table that names the guest. Without `claim`, a busy card
 keeps the guest waiting.
 
+## Answering for a sleeping machine
+
+The address of a service belongs to the machine that runs it. While that machine is proven off, the
+controller can answer for its address instead: clients keep using the address they always used, the
+front behind the address wakes the machine, and the address goes back before the machine comes on.
+
+Every address is an `[[answer.address]]`, and a front must target it: an address with no front would
+answer nothing but refusals, and the configuration is refused. The address is the host's own when
+`guest` is left out, and a guest's when `guest` names it.
+
+```toml
+[answer]
+interface = "answer0"
+management = "vmbr0"
+lan_cidr = "192.0.2.0/24"
+
+[[answer.address]]
+address = "192.0.2.41"
+guest = 4001
+
+[[front]]
+kind = "http"
+name = "media"
+listen = "192.0.2.5:8096"
+target = "192.0.2.41:8096"
+guest = 4001
+allow = ["192.0.2.0/24"]
+```
+
+With this, the front answers in two places: on `192.0.2.5:8096` always, and on `192.0.2.41:8096`
+while hostnap answers for that address. On the claimed address the front listens at the port of its
+target, where the service was. Two fronts cannot share one port of a claimed address. Every other
+port of the address refuses connections at once.
+
+### When hostnap answers
+
+- While the host is proven off, that is asleep by hostnap's own account with its power off, hostnap
+  answers for the host's address and for the address of every guest on it.
+- While the host is on, hostnap answers for the address of a guest that two looks in a row found
+  stopped, with no lock and no task of its own.
+- In every other case it answers for nothing: a host on its way down or up, a power state nobody can
+  read, a look that is too old, observe mode.
+
+### How a claim works
+
+The answerer checks that the address is free, after the probes of RFC 5227: three probes one second
+apart, then two seconds of listening. It takes the address under a lease of a few seconds that it
+renews while the owner stays off. The lease is finite on purpose: the kernel drops the address by
+itself when hostnap stops renewing it, so a controller that hangs or loses power leaves the address
+free again within half a minute.
+
+The claim ends at once when the owner shows itself: a frame from the owner's network card, when
+`mac` names it, or traffic from the claimed address that another machine sends. A machine that
+answers for a claimed address keeps away from it for a minute, as RFC 5227 asks.
+
+The address goes back before the owner comes on. hostnap sends no power-on to the host and starts
+no guest while the address of that machine is still on the claim interface. A stop of hostnapd
+gives every address back at once.
+
+A client that is connected to the claimed address is cut off when the address goes back: from then
+on the address is the machine's own again. A browser on an `http` front shows the waiting page and
+loads again by itself; a `tcp` client connects again and reaches the machine once it is up.
+
+Answering never keeps the host on: a broken answerer is an alert, and the hostnapd that systemd
+starts again takes the addresses once more.
+
+### The claim interface
+
+The claimed addresses sit on the claim interface, and the kernel must never answer ARP for them
+there, because the answerer does. The claim interface needs a network card address of its own. On a
+controller with one network port it is a macvlan child of the bridge: it is on the same wire, and
+it gets a card address of its own. Give it a name without a dot, such as `answer0`: a kernel
+setting cannot name an interface with a dot in it. In `/etc/network/interfaces`, add to the block
+of the bridge:
+
+```text
+iface vmbr0 inet static
+        ...
+        post-up /usr/sbin/ip link add link vmbr0 name answer0 type macvlan mode bridge || true
+        post-up /usr/sbin/ip link set answer0 up
+        post-down /usr/sbin/ip link del answer0 || true
+```
+
+Then the kernel settings. The package brings an example in
+`/usr/share/doc/hostnap/examples/60-hostnap-answer.conf`; replace the interface names in it and
+load it:
+
+```sh
+sudo install -D -m 0644 /usr/share/doc/hostnap/examples/60-hostnap-answer.conf \
+     /etc/sysctl.d/60-hostnap-answer.conf
+sudo sysctl --system
+```
+
+| Setting | Claim interface | Management interface |
+| --- | --- | --- |
+| `arp_ignore` | 8 | 1 or 2 |
+| `arp_announce` | 2 | 2 |
+| `rp_filter` | 0 or 2 | any |
+
+For each setting the kernel uses the larger of the value under `all` and the interface's own.
+hostnap reads these settings before it claims anything, and claims nothing while one of them is
+wrong. `hostnap check` names what is missing.
+
+### Looking at the answers
+
+`hostnap answer status` shows every address and what the answerer does with it: checking, answered
+for, keeping away. `sudo hostnap answer release` gives every claimed address back at once; it also
+works while hostnapd is stopped. A running hostnapd takes the addresses again while their owners are
+off.
+
+After a guest was started through hostnap, its address stays the guest's own until the guest has
+been seen running. A start that never shows itself keeps the address free for forty minutes.
+
 ## Not too often
 
 Programs on a network knock again and again. So wakes by fronts have two limits: at least
@@ -274,8 +387,9 @@ guest counts as used too: hostnap does not ask it to shut down because it fell i
 
 ## Good to know
 
-- The front does not take over the address of the service. Clients have to use the address of the
-  controller.
+- By itself a front does not take over the address of the service. Clients have to use the address of
+  the controller, unless [answer](#answering-for-a-sleeping-machine) lets the controller answer for
+  the address of a sleeping machine.
 - Write an IP address as `target`, not a name. A name is only good while its name server answers, and a
   name server in a guest sleeps with the host.
 - Ports below 1024 work, the service has the right for it. A port that another program of the

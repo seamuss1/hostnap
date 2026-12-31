@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .. import claims, holds
+from ..answer.manager import AnswerTarget
 from ..backup import State
 from ..config import Config, HttpFront, IpmiPower, RedfishPower, TcpFront
 from ..engine import Snapshot
@@ -41,6 +42,7 @@ T = TypeVar('T')
 MEMORY = Path('/dev/shm')       # a disk that needs no time to sync, where there is one
 POWER_LOOK_S = 60.0             # how often the daemon reads the power sources at the least
 FIRST_READ_S = 2.0              # what the daemon's threads need for the first answers after a start
+ANSWER_TURN_S = 1.0             # the answerer's probes are a second apart, and its leases a few seconds long
 SETTLE_S = 3600.0
 ALL_WINDOWS = 1000              # more than any test has
 ENTITLES = re.compile(r'\b[cdl]-[0-9a-f]{24}\b')      # whoever knows such an id can end the hold
@@ -75,6 +77,10 @@ class Lab:
         if config.host.power.meter is None:
             world.plug = None
         self.simulation: Simulation = simulate(world)
+        # The simulated interface must know which addresses have owners to watch, as the real one
+        # knows every address on its wire.
+        self.simulation.answer.configure([AnswerTarget(one.address, one.mac, one.guest)
+                                          for one in config.answer.addresses])
         self.mistakes_allowed = False       # True for a test that breaks hostnap itself
         self.disk_fails = False             # True for one that takes its disk away: a tick may fail then
         # Numbers of the side effects of the present process in ticks in which something happened: an event,
@@ -115,6 +121,7 @@ class Lab:
         guard_store(app.store, life)
         for listener in app.fronts.listeners:
             listener.problem = ''
+        app.answer.start(threads=False)   # its turns come with the ticks, as every thread's does
         return Process(app)
 
     def _close_apps(self) -> None:
@@ -133,12 +140,17 @@ class Lab:
             self._wishes[0].act(app)
             self._wishes.pop(0)             # not before it was answered
             process.due = world.now
+        for listener in app.fronts.claim_listeners():
+            listener.problem = ''           # as with the fronts themselves: no socket is opened here
         process.has_ticked = world.now >= process.due
         if process.has_ticked:
             process.due = app.engine.tick() + world.now
             app.alerts.deliver()
+        app.answer.turn()       # the answerer's threads take their turn here, as everywhere else
         next_wish = self._wishes[0].at if self._wishes else process.due
         power_look_s, process.has_begun = POWER_LOOK_S if process.has_begun else FIRST_READ_S, True
+        if app.answer.configured:           # its threads do not wait for the engine
+            power_look_s = min(power_look_s, ANSWER_TURN_S)
         return min(process.due - world.now, next_wish - world.now, power_look_s)
 
     @property
@@ -289,6 +301,7 @@ class Lab:
 
     def _watch(self, process: Process) -> None:
         """What was done between two ticks is seen after the second one: the world forgets nothing."""
+        self._check_answers()
         if not process.has_ticked:
             return
         app = process.app
@@ -303,6 +316,14 @@ class Lab:
         self._check_explanation(app.engine.snapshot)
         self._check_runs_are_known(app)
         self._follow_recovery()
+
+    def _check_answers(self) -> None:
+        """Two machines never use one address: hostnap answers for an address only while the
+        machine that owns it is off. The answerer has had its turn in this tick."""
+        net = self.simulation.answer
+        for address in sorted(net.addresses()):
+            if net.owner_is_on(address):
+                raise Broken(f'hostnap answers for {address} while the machine that owns it is on')
 
     def _follow_recovery(self) -> None:
         back = self.controller.power_is_back

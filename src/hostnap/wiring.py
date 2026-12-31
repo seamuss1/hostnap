@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .alerts import Alerts
+from .answer import Answerer
 from .backup import BackupWindow
 from .claims import Claims
 from .cluster import ClusterWatch
@@ -41,14 +42,14 @@ from .holds import WakeLimits
 from .hooks import HookRunner
 from .idle_stop import IdleStops
 from .model import BadConfig, HostnapError, Refused, Unavailable
-from .ports import Clock, Network, Notifier, Runner, Transport
+from .ports import AnswerNet, Clock, Network, Notifier, Runner, Transport
 from .power import PowerPanel, ShellyMeter, build_driver
 from .power.common import Driver
 from .probes import Probes
 from .pve import LOOK_S, WRITE_S, Endpoint, PveClient
 from .remote import RemoteHost, SshTarget
 from .store import LOCK_WAIT_S, Store
-from .system import HttpsTransport, ProcessRunner, SystemClock, SystemNetwork
+from .system import HttpsTransport, LinuxAnswerNet, ProcessRunner, SystemClock, SystemNetwork
 
 if TYPE_CHECKING:
     from .sim.controller import SimPorts, Simulation
@@ -80,6 +81,9 @@ class Ports:
     connect: Callable[[Server], Transport]
     secret: Callable[[Path], str] = read_secret     # the one line in a secret file
     notifier: Notifier | None = None                # None: as [notify] in the configuration says
+    # Builds the claim interface from the configuration; None: the answerer never runs. The
+    # simulator replaces it and nothing else.
+    answer: Callable[[Config], AnswerNet] | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ class App:
     fronts: Fronts
     cluster_watch: ClusterWatch
     idle_stops: IdleStops
+    answer: Answerer
     alerts: Alerts
     engine: Engine
     ports: Ports                # for the few questions that nobody but a person asks
@@ -104,14 +109,17 @@ class App:
     tick_limit_s: float         # a tick that takes longer than this hangs
 
     def close(self) -> None:
-        """Only when no thread uses it any more. The fronts hold sockets even before they start."""
+        """Only when no thread uses it any more. The fronts hold sockets even before they start,
+        and the answerer holds addresses: both go before the store closes."""
+        self.answer.stop()
         self.fronts.stop()
         self.store.close()
 
 
 def real_ports() -> Ports:
     runner = ProcessRunner()
-    return Ports(SystemClock(runner), runner, SystemNetwork(runner), connect)
+    return Ports(SystemClock(runner), runner, SystemNetwork(runner), connect,
+                 answer=lambda config: LinuxAnswerNet(config.answer, runner))
 
 
 def connect(server: Server) -> Transport:
@@ -131,8 +139,10 @@ def simulated_ports(simulation: Simulation, config: Config, ports: SimPorts | No
         secrets[power.password_file] = world.bmc.password
     if power.meter is not None and power.meter.password_file is not None and world.plug is not None:
         secrets[power.meter.password_file] = world.plug.password
+    answer_net = use.answer
     return Ports(use.clock, use.runner, use.network, lambda server: servers[server.role],
-                 lambda path: secrets[path], use.notifier)
+                 lambda path: secrets[path], use.notifier,
+                 answer=None if answer_net is None else lambda config: answer_net)
 
 
 def assemble(config: Config, ports: Ports, *, state_dir: Path | None = None) -> App:
@@ -166,23 +176,47 @@ def _join(config: Config, ports: Ports, store: Store, pve: PveClient, driver: Dr
     # only after everything has been built. One HookRunner for the engine and its parts: one hook
     # program runs in one tick, in the whole of hostnap, whoever sends the start or the stop.
     hooks = HookRunner(host, ports.runner, store)
+    # The answerer is built before the claims and the fronts: they consult its start gate, and it
+    # opens their listeners on a claimed address. It asks the fronts through calls that are only
+    # made once everything has been built, as ``visited`` above does.
+    answer_net = ports.answer(config) if ports.answer is not None else None
+    answer = Answerer(config.answer, store, clock, answer_net,
+                      listeners=_ClaimListeners(lambda address: fronts.bind_address(address),
+                                                lambda address: fronts.unbind_address(address)),
+                      max_age_s=config.controller.check_every_s + tick_limit_s(config))
     claims = Claims(store, pve, host, config.backup, visited=lambda vmid: fronts.is_visited(vmid),
-                    hooks=hooks)
+                    hooks=hooks, answer=answer)
     idle_stops = IdleStops(store, pve, host, config.backup, visited=lambda vmid: fronts.is_visited(vmid),
                            used_since=lambda vmid, moment: fronts.used_since(vmid, moment), hooks=hooks)
     backup = BackupWindow(config.backup, store, clock, pve, ports.runner, limits,
                           autostart_grace_s=host.wake.autostart_grace_s)
     fronts = Fronts(config.fronts, host, store, clock, pve, lambda: engine.nudge(),
-                    rules=_header_rules(config), hooks=hooks)
+                    rules=_header_rules(config), hooks=hooks, answer=answer)
     cluster_watch = ClusterWatch(host.cluster, store, clock, pve, limits)
     # Fronts come after the claims: a claim that takes a card in this tick is seen by a front that
     # would start another guest on it. Idle stops come after the fronts: a guest that a front
-    # started in this tick is not looked at again in this one.
+    # started in this tick is not looked at again in this one. The answerer comes after them all:
+    # its verdicts only describe what the other parts have decided.
     engine = Engine(config, store, clock, pve, panel,
-                    [probes, claims, backup, fronts, cluster_watch, idle_stops], ssh=ssh, hooks=hooks)
+                    [probes, claims, backup, fronts, cluster_watch, idle_stops, answer],
+                    ssh=ssh, hooks=hooks)
     return App(config, clock, store, pve, panel, probes, claims, backup, fronts, cluster_watch,
-               idle_stops, Alerts(store, notifier, host.name), engine, ports, limits,
+               idle_stops, answer, Alerts(store, notifier, host.name), engine, ports, limits,
                tick_limit_s(config))
+
+
+class _ClaimListeners:
+    """The answer manager's view of the fronts: the listeners that answer on a claimed address.
+    ``bind`` raises when a listener cannot open, and the manager then releases and backs off."""
+
+    def __init__(self, bind: Callable[[str], None], unbind: Callable[[str], None]) -> None:
+        self._bind, self._unbind = bind, unbind
+
+    def bind(self, address: str) -> None:
+        self._bind(address)
+
+    def unbind(self, address: str) -> None:
+        self._unbind(address)
 
 
 # --- the host -----------------------------------------------------------------------------------

@@ -35,3 +35,19 @@ class Part(Protocol):
     def step(self, look: Look) -> bool:
         """At most one side effect. Called once per tick, only while the host is awake, in any
         mode. True if the part wants the next tick soon."""
+
+
+class GuestAnswer(Protocol):
+    """The gates of the answerer. Every place that starts a guest consults the first before the
+    request goes; the engine consults the second before it switches the host on: a guest whose
+    address is claimed hands the address back, and the host hands every address back."""
+
+    def before_start(self, vmid: int) -> bool:
+        """False: the claimed address is still on the interface, and the start may not go yet."""
+
+    def finish_start(self, vmid: int, confirmed_failed: bool) -> None:
+        """The outcome of the start is known. Only a definite failure lifts the hold early."""
+
+    def before_power_on(self) -> bool:
+        """False: a claimed address is still on the interface, and the host may not be switched
+        on yet."""

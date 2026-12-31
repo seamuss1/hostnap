@@ -117,6 +117,7 @@ GUIDES = {
     'host.power': ('Power', 'power.md'), 'host.gpu': ('Sharing graphics cards', 'gpu-claims.md'),
     'host.check': ('Your own checks', 'faq.md#can-hostnap-ask-a-program-of-mine-whether-the-host-is-busy'),
     'backup': ('Backups', 'backups.md'), 'front': ('Wake fronts', 'wake-fronts.md'),
+    'answer': ('Answering for a sleeping machine', 'wake-fronts.md#answering-for-a-sleeping-machine'),
     'api': ('HTTP interface', 'api.md'), 'notify': ('Alerts', 'monitoring.md#alerts')}
 
 POSSIBLE = {'cipher_suite': '`3`, `17`'}

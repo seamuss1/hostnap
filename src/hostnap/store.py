@@ -126,6 +126,11 @@ CAUSES: dict[str, Severity] = {
     'claim-expired': Severity.NOTICE,
     'claim-failed': Severity.NOTICE,
     'guest-stop-failed': Severity.ALERT,
+    # the answerer: answering for the addresses of sleeping machines
+    'address-claimed': Severity.INFO,
+    'address-released': Severity.INFO,
+    'address-conflict': Severity.NOTICE,
+    'answer-failed': Severity.ALERT,
     # idle stops
     'guest-idle-stop': Severity.INFO,
     'would-idle-stop': Severity.INFO,

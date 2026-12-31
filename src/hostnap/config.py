@@ -764,6 +764,37 @@ class GuestConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
+class AnswerAddress:
+    """[[answer.address]]: an address of a sleeping machine that the controller answers for."""
+    address: str = _setting(_address_v4, "the sleeping machine's own address")
+    mac: str = _setting(_mac, "the owner's network card; any frame from it ends the claim at once",
+                        default='')
+    guest: int | None = _setting(
+        _vmid, 'the guest whose address this is; left out, it is the host\'s own address', default=None)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AnswerConfig:
+    """[answer]: answering for the addresses of sleeping machines, so that clients keep reaching
+    them through the controller while the owner is off. The timings of the answering are constants,
+    not settings."""
+    interface: str | None = _setting(
+        _matching(r'[A-Za-z0-9_.-]{1,15}', 'is not a network interface', ''),
+        'the controller interface that carries claimed addresses; the kernel must never answer ARP '
+        'on it', default=None)
+    management: str | None = _setting(
+        _matching(r'[A-Za-z0-9_.-]{1,15}', 'is not a network interface', ''),
+        "the controller's own LAN interface; replies for claimed addresses must never leave from it",
+        default=None)
+    lan_cidr: Network | None = _setting(
+        _network, 'the LAN the claimed addresses live on; the only route in the claim table',
+        default=None)
+    table: int = _setting(_whole(1000, 252000), 'the policy-routing table for claimed-address replies',
+                          default=2070)
+    addresses: tuple[AnswerAddress, ...] = _table(AnswerAddress, key='address', many=True)
+
+
+@dataclass(frozen=True, kw_only=True)
 class GpuConfig:
     """[[host.gpu]]: a card that can be claimed."""
     name: str = _setting(_name, 'the name used in claims')
@@ -1030,6 +1061,7 @@ class Config:
     backup: BackupConfig = _defaults(BackupConfig)
     fronts: tuple[TcpFront | HttpFront | WolFront, ...] = _table(
         TcpFront, HttpFront, WolFront, key='front', tag='kind', many=True)
+    answer: AnswerConfig = _defaults(AnswerConfig)
     api: ApiConfig = _defaults(ApiConfig)
     notify: NotifyConfig = _defaults(NotifyConfig)
     source: str = ''
@@ -1275,6 +1307,7 @@ def _checks(config: Config) -> Iterator[_Check]:
     for path, front in _numbered('front', config.fronts):
         yield from _front_checks(path, front, host)
     yield _check_magic_packets(config.fronts)
+    yield _answer_checks(config)
     yield _check_listeners(config)
     yield _check_repeats('api.token', config.api.tokens, 'name')
     yield _check_repeats('api.token', config.api.tokens, 'sha256')
@@ -1579,6 +1612,61 @@ def _check_listeners(config: Config) -> _Check:
         first = seen.setdefault(listen, path)
         if first != path:
             yield Problem(path, f'is already used by {first}')
+
+
+def _answer_checks(config: Config) -> _Check:
+    """The answers are only as good as their fronts: an address nobody listens on would answer
+    nothing but refusals, so every address needs a front that targets it."""
+    answer = config.answer
+    if not answer.addresses:
+        return
+    for setting in ('interface', 'management', 'lan_cidr'):
+        if getattr(answer, setting) is None:
+            yield Problem(f'answer.{setting}', 'is missing',
+                          'Every [[answer.address]] needs these three settings of [answer].')
+    if answer.interface is not None and answer.interface == answer.management:
+        yield Problem('answer.interface', 'is the management interface',
+                      'Replies for claimed addresses must never leave from the management interface.')
+    listeners = {front.listen.host for _, front in _numbered('front', config.fronts)
+                 if isinstance(front, RelayFront) and front.listen is not _UNREAD}
+    if config.api.listen is not None and config.api.listen is not _UNREAD:
+        listeners.add(config.api.listen.host)
+    targets = {front.target.host for _, front in _numbered('front', config.fronts)
+               if isinstance(front, RelayFront)}
+    claimed = {entry.address for entry in answer.addresses if entry.address is not _UNREAD}
+    doors: dict[HostPort, str] = {}
+    for path, front in _numbered('front', config.fronts):
+        if not isinstance(front, RelayFront) or front.target.host not in claimed:
+            continue
+        door = doors.setdefault(front.target, path)
+        if door != path:
+            yield Problem(f'{path}.target', f'is the same as in {door}',
+                          'While hostnap answers for this address, each front listens on the '
+                          'address at the port of its target, and one port has one listener.')
+    seen: dict[str, str] = {}
+    for path, entry in _numbered('answer.address', answer.addresses):
+        try:
+            if entry.address is _UNREAD:
+                continue
+            first = seen.get(entry.address)
+            if first is not None:
+                yield Problem(f'{path}.address', f'is the same as in {first}',
+                              'Every address is claimed once and only once.')
+            seen[entry.address] = path
+            if entry.address in listeners:
+                yield Problem(f'{path}.address', 'is already a listen address',
+                              'A claimed address is a client\'s view of a sleeping machine, '
+                              'not an address of the controller.')
+            if entry.address not in targets:
+                yield Problem(path, 'has no front that targets it',
+                              'The claim has no listener without a [[front]] whose target is '
+                              'this address; clients would only get refusals.')
+        except _SkipCheck:
+            continue
+        try:
+            yield from _check_guests(f'{path}.guest', _present(entry.guest), config.host)
+        except _SkipCheck:
+            continue
 
 
 def _check_api(api: ApiConfig) -> _Check:

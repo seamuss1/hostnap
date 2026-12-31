@@ -101,6 +101,7 @@ come twice, and none is lost.
 | `window-missed` | a backup window did not open | For example because the controller was off. |
 | `job-lost` | lost sight of a backup | hostnap no longer knows whether it runs, and lets the host go to sleep: [what to do](backups.md#if-a-target-falls-silent). |
 | `front-disabled` | a wake front is out of service | The alert says why, for example that another program uses its port. |
+| `answer-failed` | cannot answer for its addresses | The answerer broke, for example because its claim interface is gone. It gives every claimed address back, and hostnapd starts fresh and takes them again. |
 | `schedule-missed` | missed a scheduled wake | |
 | `clock-waits` | set times wait for the clock | The clock of the controller has not been synchronised for an hour. Scheduled wakes and backup windows wait until it is. |
 | `store-replaced` | hostnap lost its records | The database was damaged. The old file is kept, and hostnap only watches again. |

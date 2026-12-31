@@ -16,6 +16,7 @@ from difflib import get_close_matches
 
 from .claims import ClaimStatus
 from .client import (
+    AnswerLine,
     BackupRun,
     BackupStatus,
     BackupWindow,
@@ -31,6 +32,7 @@ from .config import Shown, format_bytes
 from .model import Kind, Lease, Mode, Phase, Power
 from .store import CAUSES, Severity
 from .web.page import (
+    ANSWERS,
     FRONTS,
     RUNS,
     about_drill,
@@ -401,6 +403,8 @@ def _facts(state: Status, zone: tzinfo | None, on: bool) -> list[tuple[str, str]
         facts.append(('Wake fronts', '; '.join(
             f'{one.name}: {FRONTS.get(one.state, one.state) if one.ok else one.problem}'
             for one in state.fronts)))
+    if state.answer:
+        facts.append(('Answered addresses', '; '.join(_answer(one) for one in state.answer)))
     if state.sleep_request is not None and state.sleep_request.state in ('waiting', 'running'):
         facts.append(('Sleep now', f'asked for by {state.sleep_request.who}. {state.sleep_request.note}'))
     if state.drill is not None and drilling(state):
@@ -436,6 +440,24 @@ def _claim(one: ClaimStatus, now: float, zone: tzinfo | None) -> str:
     text = f'{", ".join(claim.gpus)}: {claim.owner} {_CLAIMS.get(claim.state, claim.state)}'
     until = f'until {when(claim.expires, now, zone)}'
     return f'{text} {until}' if claim.state == 'granted' else f'{text}. {sentence(one.note)}'.rstrip()
+
+
+def _answer(one: AnswerLine) -> str:
+    """One claimed address, as a line of the status screen."""
+    who = one.address if one.guest is None else f'{one.address} (guest {one.guest})'
+    if one.problem:
+        return f'{who}: {one.problem}'
+    if one.state == 'held' and one.lease_left_s is not None:
+        return f'{who}: answered for, {span(one.lease_left_s)} of the lease left'
+    return f'{who}: {ANSWERS.get(one.state, one.state)}'
+
+
+def answer(lines: Sequence[AnswerLine], look: Look) -> str:
+    """The addresses hostnap answers for, as "hostnap answer status" shows them."""
+    if not lines:
+        return flow('hostnap is not answering for any address. It answers for an address while its '
+                    'owner is proven off, and gives it back before the owner comes on.', look)
+    return flow('\n'.join(_answer(one) for one in lines), look)
 
 
 def _backup_fact(backup: BackupStatus, now: float, zone: tzinfo | None) -> str:

@@ -98,7 +98,7 @@ fails does not count as a look.
 | `pve.py` | Proxmox API client: token, fingerprint or CA pin, typed answers |
 | `system.py` | real ports: clock, processes, ping, TCP, HTTPS with pinning |
 | `power/` | IPMI, Redfish, Wake-on-LAN, command; watt meter; `panel.py` combines them |
-| `parts.py` | what the engine and its parts (probes, claims, backup window, fronts) say to each other |
+| `parts.py` | what the engine and its parts (probes, claims, backup window, fronts, answering) say to each other |
 | `probes.py` | blockers from guests, traffic, tasks, cluster, custom commands |
 | `holds.py` | demands, leases, the operator's pause |
 | `claims.py`, `claim_run.py` | GPU claims, and the command that holds one while a program runs |
@@ -109,6 +109,7 @@ fails does not count as a look.
 | `engine.py` | the state machine, idle clock, drill, observe mode |
 | `alerts.py` | which events tell a person, and the notification command or webhook |
 | `fronts/` | TCP, HTTP and Wake-on-LAN listeners |
+| `answer/` | answering for the addresses of sleeping machines: a claim per address with a finite lease, given back before the owner comes on |
 | `api.py`, `client.py`, `web/` | HTTP API and its client, metrics, read-only status page |
 | `wiring.py` | builds everything from a `Config` and a set of ports; shared with the simulator |
 | `daemon.py` | threads, signals, systemd notify and watchdog |
@@ -358,7 +359,11 @@ hold the connection, wake, connect when ready, replay the bytes read and copy. H
 a 503 starting page that polls a passive status address, or hold the request and forward it
 once. A held request that asked for an event stream is answered at once with a 200 and kept alive
 by comments while the host wakes, then carries the service's stream; a failure is said in the
-stream, never as a second status line. There is no address take-over (ARP) in this version.
+stream, never as a second status line. An `[[answer.address]]` names the address of a sleeping
+machine that a front targets. While its owner is proven off, the controller claims the address on
+its claim interface, after the probes of RFC 5227 and under a lease of finite length that it
+renews, and gives it back before the owner comes on. Answering never keeps the host on: a broken
+answerer is an event, not a reason to stay awake.
 
 ## 10. API and CLI
 

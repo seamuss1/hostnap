@@ -50,7 +50,9 @@ Also think of:
 - the user for hostnap on the management controller,
 - its key in `authorized_keys` and its line in `/etc/sudoers.d` on the machines with backup jobs,
 - the backup schedules and timers that you had switched off,
-- programs that pointed at a wake front: they need the real address again.
+- programs that pointed at a wake front: they need the real address again,
+- the claim interface and `/etc/sysctl.d/60-hostnap-answer.conf`, if hostnap answered for the
+  addresses of sleeping machines.
 
 ## Only for a while
 

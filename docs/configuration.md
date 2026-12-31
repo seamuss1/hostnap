@@ -422,6 +422,27 @@ An address of the controller that wakes the host when somebody uses it. Guide: [
 | `macs` | addresses whose magic packets wake the host | **needed** |  |
 | `ports` | UDP ports to listen on | `9` | 1 to 65535 |
 
+## `[answer]`
+
+Answering for the addresses of sleeping machines, so that clients keep reaching them through the controller while the owner is off. The timings of the answering are constants, not settings. Guide: [Answering for a sleeping machine](wake-fronts.md#answering-for-a-sleeping-machine).
+
+| Setting | Meaning | If left out | Possible |
+| --- | --- | --- | --- |
+| `interface` | the controller interface that carries claimed addresses; the kernel must never answer ARP on it | not set |  |
+| `management` | the controller's own LAN interface; replies for claimed addresses must never leave from it | not set |  |
+| `lan_cidr` | the LAN the claimed addresses live on; the only route in the claim table | not set |  |
+| `table` | the policy-routing table for claimed-address replies | `2070` | 1000 to 252000 |
+
+## `[[answer.address]]`
+
+An address of a sleeping machine that the controller answers for.
+
+| Setting | Meaning | If left out | Possible |
+| --- | --- | --- | --- |
+| `address` | the sleeping machine's own address | **needed** |  |
+| `mac` | the owner's network card; any frame from it ends the claim at once | not set |  |
+| `guest` | the guest whose address this is; left out, it is the host's own address | not set | number of a guest |
+
 ## `[api]`
 
 The local socket, and the optional HTTP address. Guide: [HTTP interface](api.md).

@@ -87,6 +87,48 @@ class Reading:
     changing: bool = False    # the source says it is on its way up or down
 
 
+class AnswerNet(Protocol):
+    """The claim interface: its addresses, its frames, and what the kernel says about it.
+
+    The real one runs ``ip`` and reads ``/proc`` (``system.LinuxAnswerNet``); a simulated world
+    stands in for both. Every method raises ``model.HostnapError`` when it cannot do its work;
+    the answerer decides what a failure means."""
+
+    def claim_mac(self) -> str:
+        """The MAC of the interface that carries claimed addresses. Raises when there is none."""
+
+    def our_macs(self) -> frozenset[str]:
+        """Every MAC this controller owns. Frames from them are our own and are ignored."""
+
+    def selftest(self) -> list[str]:
+        """Every reason the kernel would not answer for a claimed address, in plain sentences.
+        Empty when the interface is fit. The answerer claims nothing while it is not."""
+
+    def addresses(self) -> frozenset[str]:
+        """The IPv4 addresses now on the claim interface, for the reconciliation at a start."""
+
+    def add_address(self, address: str, valid_lft: int) -> None:
+        """Put the /32 on the claim interface with a finite life, and its policy rule."""
+
+    def renew_address(self, address: str, valid_lft: int) -> None:
+        """Give the address a new finite life."""
+
+    def remove_address(self, address: str) -> None:
+        """Take one address and its rule off the claim interface."""
+
+    def remove_all(self) -> None:
+        """Take every claimed address and every rule off the claim interface."""
+
+    def send(self, frame: bytes) -> None:
+        """One Ethernet frame, out through the claim interface."""
+
+    def recv(self, timeout_s: float = 1.0) -> bytes | None:
+        """One Ethernet frame in, or None when none came within the time."""
+
+    def close(self) -> None:
+        """Nothing is left open."""
+
+
 class Notifier(Protocol):
     def send(self, subject: str, text: str, event: Mapping[str, Any]) -> None:
         """Best effort. A failure is recorded and never changes a decision."""

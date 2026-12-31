@@ -15,7 +15,7 @@ from datetime import datetime, tzinfo
 from importlib import resources
 from typing import Protocol
 
-from ..client import BackupRun, ReasonLine, Status
+from ..client import AnswerLine, BackupRun, ReasonLine, Status
 from ..model import Kind, Mode, Phase, Power, Role
 
 Headers = tuple[tuple[str, str], ...]
@@ -33,6 +33,9 @@ RUNS = {'ok': 'made', 'failed': 'failed', 'skipped': 'skipped', 'lost': 'out of 
         'starting': 'starts', 'running': 'runs', 'stopping': 'is asked to stop'}
 FRONTS = {None: 'listening', 'unchecked': 'listening', 'ready': 'ready', 'asleep': 'asleep',
           'waking': 'waking up', 'busy': 'waiting', 'failed': 'failed', 'unavailable': 'no answer'}
+# Words for the states of the addresses hostnap answers for, also for the command line.
+ANSWERS = {'idle': 'not claimed', 'probing': 'checking', 'waiting': 'checking',
+           'held': 'answered for', 'backoff': 'keeping away'}
 
 
 # --- in words -------------------------------------------------------------------------------------
@@ -287,8 +290,8 @@ def _content(status: Status, title: str, more: str, zone: tzinfo | None) -> _Htm
                 mode=_mode(status),
                 countdown=_countdown(status), trouble=_trouble(status, zone), reasons=_reasons(status, zone),
                 facts=_facts(status, zone), guests=_guests(status), claims=_claims(status, zone),
-                backups=_backups(status, zone), fronts=_fronts(status), version=status.version,
-                looked=_looked(status, at(status.looked_at)))
+                backups=_backups(status, zone), fronts=_fronts(status), answers=_answers(status),
+                version=status.version, looked=_looked(status, at(status.looked_at)))
 
 
 def _looked(status: Status, at: _Html) -> _Html:
@@ -455,6 +458,24 @@ def _fronts(status: Status) -> _Html:
     return _section('fronts', 'Wake fronts', _list(rows))
 
 
+def _answers(status: Status) -> _Html:
+    rows = [_row(_answer_who(one), ANSWERS.get(one.state, one.state), _answer_text(one),
+                 sign='good' if one.state == 'held' else '') for one in status.answer]
+    return _section('answers', 'Answered addresses', _list(rows))
+
+
+def _answer_who(one: AnswerLine) -> str:
+    return one.address if one.guest is None else f'{one.address} (guest {one.guest})'
+
+
+def _answer_text(one: AnswerLine) -> str:
+    if one.problem:
+        return one.problem
+    if one.state == 'held' and one.lease_left_s is not None:
+        return f'{one.lease_left_s:.0f} s of the lease left'
+    return ''
+
+
 def _file(name: str) -> _Html:
     return _Html(resources.files(__package__).joinpath(name).read_text('utf-8'))
 
@@ -505,5 +526,6 @@ _CONTENT = """<div class="sheet" data-mood="{mood}">
 {guests}
 {backups}
 {fronts}
+{answers}
 <footer>hostnap {version}, {looked}</footer>
 </div>"""

@@ -903,6 +903,97 @@ class Fronts(Case):
                 self.assert_refused(text % claim, 'front[1].claim')
 
 
+class Answering(Case):
+    """[[answer.address]]: the addresses the controller answers for while a machine sleeps. The
+    claim has no listener without a front that targets it, and the settings have their own rules."""
+
+    ANSWER = '''
+[answer]
+interface = "end0"
+management = "end1"
+lan_cidr = "192.0.2.0/24"
+
+[[answer.address]]
+address = "192.0.2.41"
+mac = "00:00:5E:00:53:01"
+'''
+    LISTENER = '''
+[[front]]
+kind = "tcp"
+name = "desktop"
+listen = "192.0.2.5:3389"
+target = "192.0.2.41:3389"
+allow = ["192.0.2.0/24"]
+'''
+
+    def test_the_defaults_leave_answering_alone(self) -> None:
+        answer = config.parse(BASE).answer
+        self.assertEqual((answer.interface, answer.management, answer.lan_cidr, answer.table,
+                          answer.addresses), (None, None, None, 2070, ()))
+
+    def test_a_good_answer_is_accepted(self) -> None:
+        text = BASE + self.ANSWER + self.LISTENER
+        self.assertEqual(refused(text), ())
+        (entry,) = config.parse(text).answer.addresses
+        self.assertEqual(entry.address, '192.0.2.41')
+        self.assertEqual(entry.mac, '00:00:5e:00:53:01')
+        self.assertIsNone(entry.guest)
+
+    def test_every_address_needs_the_three_settings(self) -> None:
+        text = BASE + '\n[answer]\ninterface = "end0"\n\n[[answer.address]]\naddress = "192.0.2.41"\n' \
+            + self.LISTENER
+        self.assert_refused(text, 'answer.management', 'answer.lan_cidr')
+
+    def test_the_claim_interface_is_not_the_management_interface(self) -> None:
+        text = self.ANSWER.replace('management = "end1"', 'management = "end0"')
+        self.assert_refused(BASE + text + self.LISTENER, 'answer.interface')
+
+    def test_an_address_is_claimed_once_and_only_once(self) -> None:
+        second = '\n[[answer.address]]\naddress = "192.0.2.41"\n'
+        self.assert_refused(BASE + self.ANSWER + second + self.LISTENER, 'answer.address[2].address')
+
+    def test_a_claimed_address_is_not_a_listen_address(self) -> None:
+        front = ('[[front]]\nkind = "tcp"\nname = "media"\nlisten = "192.0.2.6:80"\n'
+                 'target = "192.0.2.5:80"\nallow = ["192.0.2.0/24"]\n')
+        text = self.ANSWER.replace('192.0.2.41', '192.0.2.5')
+        self.assert_refused(BASE + text + self.LISTENER + front, 'answer.address[1].address')
+
+    def test_two_fronts_cannot_share_a_port_of_a_claimed_address(self) -> None:
+        """Each front listens on the claimed address at the port of its target."""
+        second = self.LISTENER.replace('name = "desktop"', 'name = "desk2"').replace(
+            'listen = "192.0.2.5:3389"', 'listen = "192.0.2.5:3390"')
+        self.assert_refused(BASE + self.ANSWER + self.LISTENER + second, 'front[2].target')
+        apart = second.replace('target = "192.0.2.41:3389"', 'target = "192.0.2.41:3390"')
+        self.assertEqual(refused(BASE + self.ANSWER + self.LISTENER + apart), ())
+        # Two fronts for one port of a machine nobody answers for stay allowed.
+        self.assertEqual(refused(BASE + self.LISTENER + second), ())
+
+    def test_an_address_nobody_targets_is_refused(self) -> None:
+        other = self.LISTENER.replace('target = "192.0.2.41:3389"', 'target = "192.0.2.43:3389"')
+        self.assert_refused(BASE + self.ANSWER + other, 'answer.address[1]')
+
+    def test_a_guest_must_be_a_described_guest(self) -> None:
+        guest = self.ANSWER.replace('mac = "00:00:5E:00:53:01"', 'mac = "00:00:5E:00:53:01"\nguest = %s')
+        self.assert_refused(BASE + GUEST + (guest % 4002) + self.LISTENER, 'answer.address[1].guest')
+        self.assertEqual(refused(BASE + GUEST + (guest % 4001) + self.LISTENER), ())
+
+    def test_the_settings_have_their_own_rules(self) -> None:
+        for line, bad, path in (
+                ('address = "192.0.2.41"', 'address = "not an address"', 'answer.address[1].address'),
+                ('address = "192.0.2.41"', 'address = "192.0.2.256"', 'answer.address[1].address'),
+                ('mac = "00:00:5E:00:53:01"', 'mac = "00:00:5E:00:53"', 'answer.address[1].mac'),
+                ('mac = "00:00:5E:00:53:01"', 'mac = "zz:00:5E:00:53:01"', 'answer.address[1].mac'),
+                ('mac = "00:00:5E:00:53:01"', 'mac = "00:00:5E:00:53:01"\nguest = "soon"',
+                 'answer.address[1].guest'),
+                ('management = "end1"', 'management = ""', 'answer.management'),
+                ('interface = "end0"', 'interface = "a-very-long-interface-name"', 'answer.interface'),
+                ('[answer]', '[answer]\ntable = 999', 'answer.table'),
+                ('[answer]', '[answer]\ntable = 252001', 'answer.table'),
+        ):
+            with self.subTest(bad):
+                self.assert_refused(BASE + self.ANSWER.replace(line, bad) + self.LISTENER, path)
+
+
 class Api(Case):
     TOKEN = f'[[api.token]]\nname = "x"\nrights = ["read"]\nsha256 = "{DIGEST}"\n'
 

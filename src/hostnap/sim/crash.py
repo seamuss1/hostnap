@@ -23,7 +23,7 @@ from posixpath import basename
 from typing import Any, Generic, Protocol, TypeVar
 
 from ..model import HostnapError
-from ..ports import Answer, Clock, Finished, Network, Notifier, Runner, Transport
+from ..ports import Answer, AnswerNet, Clock, Finished, Network, Notifier, Runner, Transport
 from .controller import SimPorts, Simulation
 from .truth import Truth
 
@@ -115,7 +115,8 @@ class Lifeline:
         return SimPorts(_Clock(ports.clock, self), _Transport(ports.pve, self, 'pve'),
                         _Transport(ports.redfish, self, 'redfish'), _Transport(ports.plug, self, 'plug'),
                         _Runner(ports.runner, self), _Network(ports.network, self),
-                        _Notifier(ports.notifier, self))
+                        _Notifier(ports.notifier, self),
+                        answer=None if ports.answer is None else _AnswerNet(ports.answer, self))
 
 
 def _unheard(do: Callable[[], object]) -> None:
@@ -196,6 +197,50 @@ class _Notifier:
 
     def send(self, subject: str, text: str, event: Mapping[str, Any]) -> None:
         self.life.effect('notify', lambda: self.inner.send(subject, text, event))
+
+
+@dataclass(frozen=True)
+class _AnswerNet:
+    """The claim interface of a simulated world. Every change to it is a side effect that can be
+    cut: a process that dies between two of them leaves the interface as it is, and the next
+    start reconciles it."""
+    inner: AnswerNet
+    life: Lifeline
+
+    def claim_mac(self) -> str:
+        return self.life.read(self.inner.claim_mac)
+
+    def our_macs(self) -> frozenset[str]:
+        return self.life.read(self.inner.our_macs)
+
+    def selftest(self) -> list[str]:
+        return self.life.read(self.inner.selftest)
+
+    def addresses(self) -> frozenset[str]:
+        return self.life.read(self.inner.addresses)
+
+    def add_address(self, address: str, valid_lft: int) -> None:
+        self.life.effect(f'answer add {address}', lambda: self.inner.add_address(address, valid_lft))
+
+    def renew_address(self, address: str, valid_lft: int) -> None:
+        self.life.effect(f'answer renew {address}',
+                         lambda: self.inner.renew_address(address, valid_lft))
+
+    def remove_address(self, address: str) -> None:
+        self.life.effect(f'answer remove {address}',
+                         lambda: self.inner.remove_address(address))
+
+    def remove_all(self) -> None:
+        self.life.effect('answer remove all', self.inner.remove_all)
+
+    def send(self, frame: bytes) -> None:
+        self.life.effect('answer send', lambda: self.inner.send(frame))
+
+    def recv(self, timeout_s: float = 1.0) -> bytes | None:
+        return self.life.read(lambda: self.inner.recv(timeout_s))
+
+    def close(self) -> None:
+        self.life.effect('answer close', self.inner.close)
 
 
 COMMIT = '_commit'

@@ -84,12 +84,18 @@ class ServiceUnit(unittest.TestCase):
     def test_a_refused_start_is_tried_again_slowly(self) -> None:
         """The reason may go away by itself, and nobody looks at the controller at that moment."""
         self.assertEqual(self.one('Service.RestartPreventExitStatus'), str(daemon.REFUSED))
-        again = self.one('Service.ExecStopPost')
+        again = next(one for one in self.unit['Service.ExecStopPost'] if 'hostnapd-retry.timer' in one)
         self.assertIn(f'[ "$EXIT_STATUS" != {daemon.REFUSED} ] || ', again)
         self.assertTrue(again.endswith(" restart hostnapd-retry.timer'"), again)
         timer = unit(PACKAGING / 'hostnapd-retry.timer')
         self.assertEqual(timer['Timer.Unit'], ['hostnapd.service'])
         self.assertGreaterEqual(int(timer['Timer.OnActiveSec'][0]), 60)
+
+    def test_the_answers_are_given_back_at_a_stop(self) -> None:
+        """A stop or a restart ends the claims at once; without the hook the addresses would sit on
+        the claim interface until their leases end."""
+        posts = self.unit['Service.ExecStopPost']
+        self.assertTrue(any('hostnap answer release' in one for one in posts), posts)
 
     def test_an_owner_who_stops_it_stops_the_next_try_as_well(self) -> None:
         self.assertEqual(unit(PACKAGING / 'hostnapd-retry.timer')['Unit.PartOf'], ['hostnapd.service'])
@@ -114,11 +120,15 @@ class ServiceUnit(unittest.TestCase):
                          Path(client.DEFAULT_SOCKET).parent)
         self.assertEqual(self.one('Service.User'), cli.SERVICE_USER)
 
-    def test_it_has_only_the_rights_for_low_ports_and_ping(self) -> None:
-        rights = {'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW'}
+    def test_it_has_only_the_rights_for_low_ports_ping_and_answering(self) -> None:
+        rights = {'CAP_NET_BIND_SERVICE', 'CAP_NET_RAW', 'CAP_NET_ADMIN'}
         self.assertEqual(set(self.one('Service.AmbientCapabilities').split()), rights)
         self.assertEqual(set(self.one('Service.CapabilityBoundingSet').split()), rights)
         self.assertEqual(self.one('Service.NoNewPrivileges'), 'yes')
+
+    def test_the_answerer_socket_is_not_cut_off(self) -> None:
+        """The answerer sends its frames through one AF_PACKET socket on the claim interface."""
+        self.assertIn('AF_PACKET', self.one('Service.RestrictAddressFamilies').split())
 
     def test_secrets_do_not_get_into_a_core_dump(self) -> None:
         self.assertEqual(self.one('Service.LimitCORE'), '0')

@@ -23,7 +23,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import tzinfo
 from enum import Enum, auto
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 from . import holds
 from .config import Config, GuestConfig, WakeSchedule
@@ -44,7 +44,7 @@ from .model import (
     Role,
     Unavailable,
 )
-from .parts import Look, Part
+from .parts import GuestAnswer, Look, Part
 from .ports import Clock, Reading
 from .power import ApiAnswer, PowerPanel, PowerView
 from .power.panel import LOGIN_FAILURES, LOGIN_PAUSE_S, NETWORK, SAME_BOOT_S
@@ -371,6 +371,11 @@ class Engine:
         self._pve = pve
         self._panel = panel
         self._parts = tuple(parts)
+        # The answerer, when there is one: a guest whose address is claimed hands it back before
+        # its start is asked for. It is found among the parts, which the wiring builds in order.
+        self._answering: GuestAnswer | None = cast(
+            GuestAnswer | None,
+            next((part for part in self._parts if getattr(part, 'name', '') == 'answer'), None))
         self._ssh = ssh
         self._hooks = hooks
         self._step_s = config.controller.step_every_s
@@ -1306,6 +1311,11 @@ class Engine:
              refused: Callable[[str], float]) -> float:
         """Send a request whose intent is saved, and record whether it left. An answer that got lost
         proves nothing: the next looks show what happened."""
+        if name.startswith('start:'):
+            vmid = int(name.partition(':')[2])
+            if self._answering is not None and not self._answering.before_start(vmid):
+                return refused(f'Guest {vmid} still has its address on the claim interface; the '
+                               'start is withheld until the address is handed back.')
         error: HostnapError | None = None
         try:
             send()
@@ -1587,6 +1597,11 @@ class Engine:
         asked = op.intents.get('power-on')
         if view.power is Power.ON or now.look.mono < self._no_power_on_before \
                 or (asked is not None and self._age(asked) < self._wake.repeat_s):
+            return self._step_s
+        if self._answering is not None and not self._answering.before_power_on():
+            # An address the answerer claims belongs to the host or to a guest that is about to
+            # come on with it: it is given back before the power goes, and the power waits when
+            # the kernel will not let it go.
             return self._step_s
         return self._turn_on(op)
 

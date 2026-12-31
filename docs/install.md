@@ -144,6 +144,9 @@ Backups
 Access
   pass  hostnap offers no HTTP address; commands use a local socket.
 
+Answering
+  pass  hostnap answers for no address.
+
 Storages
   pass  The storages were looked at; those that go dark are listed below.
 
@@ -151,7 +154,7 @@ What goes dark while titan sleeps
   guest   media (4001): shuts down with titan
   guest   nas (4101): shuts down with titan
 
-20 passed, 2 warnings, no problems.
+21 passed, 2 warnings, no problems.
 ```
 
 The check changes nothing. Read the last part with care: whatever is in it does not work while the

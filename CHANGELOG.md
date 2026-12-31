@@ -19,6 +19,10 @@ The first version.
 - A held wake-front request that asked for an event stream is answered at once and kept alive with
   comments while the host wakes; the service's stream is copied into it, and a failure ends it with
   one error event. The front's status and wake answers gained `over` and `joined`.
+- The controller can answer for the addresses of sleeping machines (`[answer]`): while the owner of
+  an address is proven off, the controller claims the address on its claim interface after the
+  probes of RFC 5227, under a lease of finite length, and gives it back before the owner comes on.
+  `hostnap answer status` shows every address, and `hostnap answer release` gives them back at once.
 - A trusted proxy that sends a login header twice, or without a value, is refused with a 400 before
   anything wakes.
 - Backup windows with proof that each backup has worked.

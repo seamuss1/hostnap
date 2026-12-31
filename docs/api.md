@@ -206,6 +206,7 @@ Right: `read`. The whole state. `headline` is a sentence that you can show as it
     ]
   },
   "fronts": [],
+  "answer": [],
   "alerts": [],
   "virtual_sleep": null,
   "last_failure": "",

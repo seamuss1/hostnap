@@ -146,7 +146,11 @@ class Desk:
 class Service:
     def __init__(self, desk: Desk, target: HostPort, probe: Callable[[], bool], wait_s: float,
                  host: str, store: Store, clock: Clock, limits: Limits,
-                 look: Callable[[], Look | None]) -> None:
+                 look: Callable[[], Look | None],
+                 answered_here: Callable[[], bool] = lambda: False) -> None:
+        """``answered_here``: is the address of the target on this machine now, because hostnap
+        answers for it? Then a connection to the target would reach hostnap's own listener."""
+        self._answered_here = answered_here
         self._desk = desk
         self._target = target
         self._wait_s = wait_s
@@ -188,7 +192,7 @@ class Service:
         service may accept connections long before the service itself is back, so nobody is sent
         there on the strength of what was true yesterday."""
         found = self._from_store()
-        if found.phase in OFF:
+        if found.phase in OFF or self._answered_here():
             return False
         with self._proof_lock:         # once for each change, or one would discard another's new check
             if self._proof is not None and self._proof.stretch != found.stretch:
@@ -211,6 +215,8 @@ class Service:
     def connect(self) -> socket.socket | None:
         """A connection for one client. None means that the service is not ready after all. That it
         accepts proves nothing."""
+        if self._answered_here():
+            return None                 # the listener behind that address is hostnap itself
         sock = connect(self._target, self._limits.connect_s)
         if sock is None:
             self._proof = None

@@ -56,7 +56,7 @@ from .ports import Clock, Runner
 from .power import ApiAnswer, PowerPanel, SourceReport, check_power
 from .pve import Cluster, Missing, PveClient, PveView
 from .remote import RemoteHost, SshTarget
-from .system import normal_fingerprint
+from .system import answer_settings, normal_fingerprint
 from .wiring import Ports, notifier_for, power_driver, power_meter, proxmox_client
 
 USER, TOKEN = 'hostnap@pve', 'controller'      # what setup tells the owner to create
@@ -311,6 +311,11 @@ def _json_rows(text: str | None) -> list[Row] | None:
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
 
 
+def _up(link: Row) -> bool:
+    """Whether "ip -j link show" says that the interface is up."""
+    return any(str(flag).upper() == 'UP' for flag in link.get('flags', ()))
+
+
 def _name_servers(runner: Runner) -> tuple[str, ...] | None:
     """The servers behind systemd-resolved too: its own address on this machine says nothing."""
     own = _output(runner, 'cat', '/etc/resolv.conf')
@@ -559,6 +564,7 @@ class _Examination:
         self.each('Guests', self.listed_guests, self.shutdown_routes, self.disk_controllers)
         self.each('Backups', self.foreign_backups, self.replication, self.targets, self.vzdump_storages)
         self.each('Access', self.fronts, self.api)
+        self.each('Answering', self.answering)
         self.each('Storages', self.what_goes_dark)
         return self.result(complete=self.view is not None and self.view.api)
 
@@ -1293,6 +1299,105 @@ class _Examination:
                         f'whoever can listen in can use the tokens.{may}',
                         'Listen on 127.0.0.1 behind a web server with HTTPS, or use it only in a network you '
                         'trust, and give each token no more rights than it needs.')
+
+    # --- the answers for the addresses of sleeping machines ---
+
+    def answering(self) -> Iterator[Finding]:
+        """What the claim interface must show before the answerer can take an address: the interface
+        up and with a card of its own, the kernel set so that it never answers ARP itself, the right
+        to add addresses and to send frames, and a way to give the addresses back at a stop."""
+        answer = self.config.answer
+        if not answer.addresses:
+            yield _pass('answer', 'hostnap answers for no address.')
+            return
+        interface, management = answer.interface or '', answer.management or ''
+        links = _json_rows(_output(self.ports.runner, 'ip', '-j', 'link', 'show'))
+        if links is None:
+            yield _fail('answer:ip', 'The program "ip" could not be run, and the answerer needs it for '
+                        'every claim.', 'Install the package iproute2, which has the program "ip".')
+            return
+        cards = {str(row.get('ifname', '')): row for row in links if isinstance(row, dict)}
+        claim = cards.get(interface)
+        if claim is None:
+            yield _fail('answer:interface', f'The claim interface {interface} does not exist.',
+                        'Check "interface" in the table [answer], and that the interface is set up '
+                        'before hostnap starts.')
+            return
+        wrong: list[Finding] = []
+        if not _up(claim):
+            wrong.append(_fail('answer:interface', f'The claim interface {interface} is down.',
+                               f'Bring it up with "ip link set {interface} up", and make it come up '
+                               'with the machine, for instance where its addresses are set up.'))
+        own, theirs = str(claim.get('address', '')).lower(), cards.get(management)
+        if theirs is None:
+            wrong.append(_fail('answer:mac', f'The management interface {management} does not exist, '
+                            'so the answerer will not claim any address.',
+                            'Check "management" in the table [answer].'))
+        else:
+            if not _up(theirs):
+                wrong.append(_fail('answer:management', f'The management interface {management} is '
+                               'down, and the claimed addresses have no way to the LAN.',
+                               f'Bring it up with "ip link set {management} up", and make it come up '
+                               'with the machine.'))
+            if str(theirs.get('address', '')).lower() == own:
+                wrong.append(_fail('answer:mac', f'The claim interface {interface} has the same card as the '
+                               f'management interface {management}. The answerer could not tell the frames '
+                               'of the two apart, and the kernel may not deliver them as it should.',
+                               'A macvlan child of the management interface gets a card of its own; set '
+                               '"interface" to that child.'))
+        for device, setting, allowed, wanted in answer_settings(interface, management):
+            if device == management and theirs is None:
+                continue                # said once already: the interface does not exist
+            found = self._effective(device, setting)
+            if found is None:
+                wrong.append(_fail('answer:sysctl', f'net.ipv4.conf.{device}.{setting} cannot be read.',
+                                   self._SYSCTL_REMEDY))
+            elif found not in allowed:
+                wrong.append(_fail('answer:sysctl', f'net.ipv4.conf.{device}.{setting} is in effect '
+                               f'{found} and must be {wanted}.', self._SYSCTL_REMEDY))
+        service = self.controller.service
+        if service.get('User') not in {None, '', 'root'}:
+            caps = service.get('AmbientCapabilities', '').lower()
+            lacking = [cap for cap in ('CAP_NET_ADMIN', 'CAP_NET_RAW') if cap.lower() not in caps]
+            if lacking:
+                wrong.append(_fail('answer:rights', f'hostnapd has no right to {" or ".join(lacking)}, '
+                               'and the answerer needs it to add addresses and to send frames.',
+                               f'Add {" and ".join(lacking)} to AmbientCapabilities and to '
+                               f'CapabilityBoundingSet of {SERVICE} with "systemctl edit {SERVICE}".'))
+        rules = _output(self.ports.runner, 'ip', 'rule', 'show', 'table', str(answer.table))
+        if rules is not None and rules.strip() and not self._serves():
+            wrong.append(_warn('answer:table', f'Policy-routing table {answer.table} holds rules already.',
+                               f'Find them with "ip rule show table {answer.table}". If they are not '
+                               'hostnap\'s leftovers from a crash, choose another number for "table" '
+                               'in [answer].'))
+        post = _output(self.ports.runner, 'systemctl', 'show', SERVICE, '--property=ExecStopPost')
+        if post is not None and 'answer release' not in post.lower():
+            wrong.append(_warn('answer:hook', 'hostnapd has no stop hook that gives the claimed '
+                            'addresses back. A stop or a restart would leave them on the interface '
+                            'until their lease ends.',
+                            f'Add ExecStopPost=+/usr/bin/hostnap answer release to {SERVICE}, or '
+                            'update the package.'))
+        yield from wrong
+        if not wrong:
+            yield _pass('answer', f'The claim interface {interface} can carry the claimed addresses.')
+
+    _SYSCTL_REMEDY = ('Set the values in /etc/sysctl.d and load them with "sysctl --system"; the '
+                      'package brings an example for the claim interface.')
+
+    def _effective(self, interface: str, name: str) -> int | None:
+        """The value the kernel acts on: the larger of the "all" setting and the interface's own.
+        None when either cannot be read: a setting that cannot be read is not a setting to rely on."""
+        all_value, own = self._sysctl('all', name), self._sysctl(interface, name)
+        if all_value is None or own is None:
+            return None
+        return max(all_value, own)
+
+    def _sysctl(self, interface: str, name: str) -> int | None:
+        text = _output(self.ports.runner, 'cat', f'/proc/sys/net/ipv4/conf/{interface}/{name}')
+        try:
+            return int(text.strip()) if text is not None else None
+        except (AttributeError, ValueError):
+            return None
 
     # --- what goes dark ---
 

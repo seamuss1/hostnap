@@ -13,6 +13,9 @@ The first version.
 - Says why the host is on or off: `hostnap why`.
 - Wakes over IPMI, Redfish, Wake-on-LAN or a command of your own.
 - Wake fronts for TCP, HTTP and Wake-on-LAN, which wake the host when somebody uses a service.
+- A wake front can claim a graphics card for its guest, so that the guest does not wait for ever when
+  another guest holds the card (`claim` on `[[front]]`). A claim refuses a holder that is paused, and
+  a start that would not fit in the node's memory.
 - A held wake-front request that asked for an event stream is answered at once and kept alive with
   comments while the host wakes; the service's stream is copied into it, and a failure ends it with
   one error event. The front's status and wake answers gained `over` and `joined`.

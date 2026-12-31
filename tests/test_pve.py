@@ -418,11 +418,38 @@ class View(Case):
             view = client(Api(standalone() | {'GET /nodes/titan/status': data(status)})).view()
             self.assertEqual((Power.UNKNOWN, None), (view.power, view.booted_at))
 
+    def test_the_memory_the_node_can_give_comes_with_the_view(self) -> None:
+        status = {'uptime': UPTIME, 'memory': {'total': 137438953472, 'used': 17179869184,
+                                               'free': 120259084288, 'available': 118000000000}}
+        view = client(Api(standalone() | {'GET /nodes/titan/status': data(status)})).view()
+        self.assertEqual((118000000000, NOW - UPTIME), (view.memory_available, view.booted_at))
+
+    def test_a_memory_figure_that_cannot_be_read_is_none(self) -> None:
+        for memory in (None, 'a lot', {'free': 5}, {'available': 'x'}, {'available': True}):
+            with self.subTest(memory):
+                status = {'uptime': UPTIME}
+                if memory is not None:
+                    status['memory'] = memory
+                view = client(Api(standalone() | {'GET /nodes/titan/status': data(status)})).view()
+                self.assertIsNone(view.memory_available)
+                self.assertEqual(NOW - UPTIME, view.booted_at)
+
     def test_the_backup_of_a_stopped_vm_does_not_look_like_use(self) -> None:
         api = Api(standalone() | {'GET /nodes/titan/qemu/4001/status/current': data(
             {'status': 'running', 'qmpstatus': 'prelaunch', 'lock': 'backup'})})
         guest = client(api).guest(4001, 'qemu')
         self.assertEqual((False, 'prelaunch'), (guest.running, guest.status))
+
+    def test_a_guest_whose_processor_is_stopped_is_marked_paused(self) -> None:
+        current = 'GET /nodes/titan/qemu/4001/status/current'
+        paused = client(Api(standalone() | {current: data(
+            {'status': 'running', 'qmpstatus': 'paused'})})).guest(4001, 'qemu')
+        self.assertTrue(paused.paused)
+        running = client(Api(standalone() | {current: data(
+            {'status': 'running', 'qmpstatus': 'running'})})).guest(4001, 'qemu')
+        self.assertFalse(running.paused)
+        stopped = client(Api(standalone() | {current: data({'status': 'stopped'})})).guest(4001, 'qemu')
+        self.assertFalse(stopped.paused)
 
     def test_only_active_ha_guests_of_this_host_are_named(self) -> None:
         api = Api(standalone() | {'GET /cluster/ha/resources': data([

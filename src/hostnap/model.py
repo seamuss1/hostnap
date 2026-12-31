@@ -86,6 +86,7 @@ class GuestState:
     lock: str | None = None   # 'backup', 'migrate', ...
     agent: bool | None = None
     tags: tuple[str, ...] = ()
+    paused: bool = False      # a running VM whose processor is stopped; ACPI does not reach it
 
     @property
     def running(self) -> bool:

@@ -6,8 +6,10 @@ import unittest
 from ipaddress import ip_network
 from typing import Any
 
+from hostnap import holds
 from hostnap.config import WolFront
-from hostnap.model import Phase
+from hostnap.fronts.listener import REASONS
+from hostnap.model import GuestState, Phase
 from tests.test_fronts_support import LOOPBACK, FrontCase, until
 
 GUEST_MAC = '00:00:5e:00:53:43'
@@ -16,6 +18,10 @@ HOST_MAC = '00:00:5e:00:53:20'
 
 def packet(mac: str, repeats: int = 16) -> bytes:
     return b'\xff' * 6 + bytes.fromhex(mac.replace(':', '')) * repeats
+
+
+def guest(vmid: int, status: str = 'stopped') -> GuestState:
+    return GuestState(vmid, 'qemu', f'guest-{vmid}', status)
 
 
 class MagicPackets(FrontCase):
@@ -49,7 +55,8 @@ class MagicPackets(FrontCase):
         self.send(packet(GUEST_MAC, repeats=15))
         self.send(packet('00:00:5e:00:53:99'))
         until(lambda: self.ignored('malformed') and self.ignored('other_address'))
-        self.assertIn('another machine', self.fronts.status()[0].last_ignored)
+        self.assertEqual(self.fronts.status()[0].last_ignored,
+                         f'127.0.0.1 (for 00:00:5e:00:53:99): {REASONS["other_address"]}')
         self.assertEqual(self.demands(), [])
 
     def test_a_packet_from_elsewhere_wakes_nothing(self) -> None:
@@ -63,10 +70,35 @@ class MagicPackets(FrontCase):
         self.front(self.wol())
         self.send(packet(HOST_MAC), times=3)
         until(lambda: self.ignored('own') == 3)
+        self.assertEqual(self.fronts.status()[0].last_ignored,
+                         f'127.0.0.1 (for {HOST_MAC}): {REASONS["own"]}')
         self.assertEqual(self.demands(), [])
         self.set_phase(Phase.ASLEEP)          # from somebody else this time
         self.send(packet(HOST_MAC))
         until(self.waiting)
+
+    def test_a_held_back_packet_names_its_sender_and_the_machine_it_is_for(self) -> None:
+        self.front(self.wol())
+        with self.store.tx() as tx:
+            state = holds.demand(tx, 'schedule', 'a schedule is due', explicit=False)
+            holds.withdraw(tx, state.demand.id)
+        self.send(packet(GUEST_MAC))
+        until(lambda: self.ignored('refused'))
+        self.assertEqual(self.fronts.status()[0].last_ignored,
+                         f'127.0.0.1 (for {GUEST_MAC}): {REASONS["refused"]}')
+        self.assertEqual(self.demands(), ['a schedule is due'])
+
+    def test_a_wol_front_claims_a_card_for_its_guest(self) -> None:
+        self.front(self.wol(guest=4002, claim_s=600.0))
+        self.send(packet(GUEST_MAC))
+        until(self.waiting)
+        self.wake()
+        self.tick([guest(4002), guest(4003, 'running')])
+        with self.store.read() as tx:
+            row = tx.query_one('SELECT owner, guest, state FROM claims')
+        self.assertEqual((row['owner'], row['guest'], row['state']),
+                         ('front:magic', 4002, 'preparing'))
+        self.assertEqual(self.starter.started, [])       # the claim starts the guest, not the front
 
 
 if __name__ == '__main__':

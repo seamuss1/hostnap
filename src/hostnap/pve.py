@@ -87,10 +87,12 @@ class PveView(HostView):
     """``HostView`` with what only Proxmox knows. ``quorate`` is True when the host itself is an
     online member of a quorate cluster, and None when that is unknown or there is no cluster;
     ``cluster.clustered`` tells the two apart. ``tasks`` are rows with the keys ``upid``,
-    ``type``, ``id``, ``user`` (with the token's name) and ``starttime``."""
+    ``type``, ``id``, ``user`` (with the token's name) and ``starttime``. ``memory_available`` is
+    the memory the node can give to a guest, in bytes, and None when the node does not say."""
     cluster: Cluster | None = None
     ha_guests: tuple[int, ...] | None = None   # guests on this host that HA would move or restart
     keeps_quorum: bool | None = None           # would the others stay quorate without this host
+    memory_available: int | None = None
 
     @property
     def joined(self) -> bool | None:
@@ -106,6 +108,7 @@ class GuestConfig:
     start_order: int | None
     devices: tuple[str, ...]     # values of hostpciN and devN, as the running guest has them
     tags: tuple[str, ...]
+    memory: int | None = None    # the memory the guest is configured with, in MiB
 
 
 @dataclass(frozen=True)
@@ -213,7 +216,9 @@ class PveClient:
             if isinstance(error, Unavailable) and not error.sent and not isinstance(error, PeerUnreachable):
                 # No endpoint accepts a connection. Asking again would only double the wait.
                 return PveView(self._clock.now(), Power.UNKNOWN, False, errors=tuple(errors))
-        booted_at = _attempt(errors, lambda: self.booted_at(offline=self._reported_offline(cluster)))
+        state = _attempt(errors, lambda: self._node_state(offline=self._reported_offline(cluster)))
+        booted_at = None if state is None else state[0]
+        memory_available = None if state is None else state[1]
         at = self._clock.now()
         quorate = self._host_quorate(cluster)
         if booted_at is None:
@@ -226,7 +231,8 @@ class PveClient:
         return PveView(
             at, Power.ON, True, booted_at=booted_at, quorate=quorate, guests=guests,
             tasks=None if tasks is None else tuple(_task_row(task) for task in tasks),
-            errors=tuple(errors), cluster=cluster, ha_guests=ha_guests, keeps_quorum=keeps_quorum)
+            errors=tuple(errors), cluster=cluster, ha_guests=ha_guests, keeps_quorum=keeps_quorum,
+            memory_available=memory_available)
 
     def version(self) -> Version:
         data = _mapping(self._get('read the Proxmox version', '/version'))
@@ -238,12 +244,17 @@ class PveClient:
 
     def booted_at(self, *, offline: bool = False) -> float:
         """When the present boot began, from the node's own uptime."""
+        return self._node_state(offline)[0]
+
+    def _node_state(self, offline: bool) -> tuple[float, int | None]:
+        """The boot time, and the memory the node can give to a guest. The one read carries both;
+        an unknown figure is None, and never a reason to refuse anything."""
         data = _mapping(self._get(f'read the state of {self.node}', f'/nodes/{self.node}/status',
                                   timeout_s=min(OFFLINE_READ_S, self._timeout_s) if offline else None))
         uptime = _number(data.get('uptime'))
         if not uptime:
             raise Unavailable(f'{self.node} answered without its uptime.')
-        return self._clock.now() - uptime
+        return self._clock.now() - uptime, _available(data.get('memory'))
 
     # --- cluster ----------------------------------------------------------------------------
 
@@ -320,7 +331,8 @@ class PveClient:
             vmid=vmid, type=type, name=str(data.get('name') or f'guest {vmid}'), status=status,
             netin=_whole(data.get('netin')), netout=_whole(data.get('netout')),
             uptime_s=_whole(data.get('uptime')), lock=str(data['lock']) if data.get('lock') else None,
-            agent=bool(_flag(data.get('agent'))) if type == 'qemu' else None, tags=_tags(data.get('tags')))
+            agent=bool(_flag(data.get('agent'))) if type == 'qemu' else None, tags=_tags(data.get('tags')),
+            paused=bool(status == 'running' and data.get('qmpstatus') == 'paused'))
 
     def guest_config(self, vmid: int, type: str) -> GuestConfig:
         """``current=1``: a changed GPU assignment waits for the next start and is not true yet."""
@@ -330,7 +342,7 @@ class PveClient:
         return GuestConfig(
             onboot=bool(_flag(data.get('onboot'))), start_order=int(order[1]) if order else None,
             devices=tuple(str(data[key]) for key in sorted(data) if re.fullmatch(r'(?:hostpci|dev)\d+', key)),
-            tags=_tags(data.get('tags')))
+            tags=_tags(data.get('tags')), memory=_whole(data.get('memory')))
 
     def _guests(self, errors: list[str], configs: bool) -> tuple[GuestState, ...]:
         self._check_sight()
@@ -666,6 +678,15 @@ def _number(value: Any) -> float | None:
 def _whole(value: Any) -> int | None:
     number = _number(value)
     return None if number is None else int(number)
+
+
+def _available(memory: Any) -> int | None:
+    """The memory a node can give to a guest, in bytes, from the ``memory`` of its status; None
+    when it does not say, or does not say it whole."""
+    if not isinstance(memory, Mapping):
+        return None
+    figure = _number(memory.get('available'))
+    return None if figure is None else int(figure)
 
 
 def _flag(value: Any) -> bool | None:

@@ -291,6 +291,10 @@ environment, and never appear in arguments, logs, events or errors.
   A lost caller costs at most the TTL. Priority orders the queue; it never evicts a holder. A
   waiting claim reserves all its cards against those behind it, or one that needs two could wait for
   ever. Until it is granted it ends after `wait_s` (1 h).
+- A wake front whose guest needs a card that another guest holds can claim it, when its `claim` sets
+  a time. One claim per demand, in the name of the front. The claim stops the holder and starts the
+  guest, and the front asks for nothing while the claim works. A claim that has not got its cards
+  when the demand ends is released.
 - An on-demand guest that a claim started is asked to shut down once the claim has ended and the
   guest has been quiet for 5 minutes, unless another claim is for it. If somebody else has started it
   anew meanwhile, it is left alone. Guests that gave up a card are started again when no live

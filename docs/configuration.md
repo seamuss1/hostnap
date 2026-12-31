@@ -377,6 +377,7 @@ An address of the controller that wakes the host when somebody uses it. Guide: [
 | `name` | a name for status and events | **needed** |  |
 | `allow` | who may use it; nobody else is answered | **needed** |  |
 | `guest` | a guest to start as well | not set | number of a guest |
+| `claim` | how long a claim lasts when the guest needs a card that is busy; left out, a busy card keeps the guest waiting | not set | 1m to 1d |
 
 ### `[[front]]` with `kind = "tcp"`
 

@@ -27,7 +27,7 @@ from enum import Enum
 from typing import Any
 
 from . import holds
-from .config import BackupConfig, GpuConfig, HostConfig, VzdumpJob
+from .config import BackupConfig, GpuConfig, HostConfig, VzdumpJob, format_bytes
 from .holds import (
     MAX_HOLD_S,
     MIN_HOLD_S,
@@ -53,7 +53,7 @@ from .model import (
     Unavailable,
 )
 from .parts import Look
-from .pve import PveClient, Rejected
+from .pve import PveClient, PveView, Rejected
 from .store import FINAL_CLAIMS, Store, StoreError, Tx, decode, encode
 
 WAIT_S = 3600.0             # how long a claim may wait for its cards if nothing else is said
@@ -66,6 +66,13 @@ START_TRIES = 3
 LATE_START_S = 120.0        # a start that was asked for may still show this long after
 LATE_STOP_S = 600.0         # a guest that was asked to stop may still do so this long after
 UNSENT_S = 20.0             # until a request that could not even be sent is tried again
+# A guest with a passed-through device needs memory beyond the memory it is configured with, and the
+# node keeps some for itself. A start without room for both is refused, never tried.
+START_OVERHEAD_GIB = 1.0
+START_MARGIN_GIB = 1.5
+# The node's figure is read before its guests are, so a guest that has just stopped may still be in
+# it. A shortage refuses a start only once it has been seen this long.
+ROOM_S = 30.0
 # Pauses between the attempts to tidy up after a claim. When they are used up, a person has to do it.
 RETRY_S = (60.0, 300.0, 900.0, *(3600.0,) * 24)
 SAME_START_S = 15.0         # beyond the time of the reads: one slow answer, and rounding
@@ -631,6 +638,9 @@ class Claims:
             elif tick.look.mode is not Mode.ARMED:
                 return self._fail(job, f'{who} uses the card, and hostnap shuts nothing down before it is '
                                        'armed.')
+            elif guest.paused:
+                return self._fail(job, f'{who} is paused, so an ACPI shutdown will not reach it and its '
+                                       'cards stay pinned. Resume it in Proxmox, then ask again.')
             else:
                 asked.append(guest)
         if waits:
@@ -664,11 +674,39 @@ class Claims:
     def _start_own(self, job: _Job, guest: GuestState, tick: _Tick) -> _Progress:
         if guest.status != 'stopped' or guest.lock:
             return self._wait(job, f'{self._called(guest)} {_not_startable(guest)}')
-        if not job.work.started and not self._save_intent(job, replace(job.work, started=True)):
-            return _Progress.SOON
+        if not job.work.started:
+            # Only before the first request: after it, the memory that is missing is the guest's own.
+            short = (job.claim.id, f'short:{guest.vmid}')
+            if problem := self._no_room(guest, tick):
+                if self._is_so(job, short[1], ROOM_S, tick):
+                    return self._fail(job, problem)
+                return self._wait(job, problem)
+            self._since.pop(short, None)
+            if not self._save_intent(job, replace(job.work, started=True)):
+                return _Progress.SOON
         self._wait(job, f'{self._called(guest)} is starting.')
         progress, problem = self._start(job, guest, tick)
         return self._fail(job, problem) if problem else progress
+
+    def _no_room(self, guest: GuestState, tick: _Tick) -> str:
+        """A guest with a passed-through device must fit in the memory the node can give: the memory
+        it is configured with, some for the device, and some the node keeps for itself. A figure
+        that cannot be read never refuses a start."""
+        view = tick.look.view
+        room = view.memory_available if isinstance(view, PveView) else None
+        if room is None:
+            return ''
+        try:
+            config = self._pve.guest_config(guest.vmid, guest.type)
+        except HostnapError:
+            return ''
+        if config.memory is None or not config.devices:
+            return ''
+        need = (config.memory + round((START_OVERHEAD_GIB + START_MARGIN_GIB) * 1024)) * 1024 * 1024
+        if need <= room:
+            return ''
+        return (f'{self._called(guest)} would not fit in the memory of {self._host.name}: it needs '
+                f'{format_bytes(need)} and only {format_bytes(room)} is available.')
 
     def _grant(self, job: _Job, own: GuestState | None, tick: _Tick) -> _Progress:
         """From here on the time of the claim counts."""

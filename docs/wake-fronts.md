@@ -189,7 +189,69 @@ allow = ["192.0.2.0/24"]
 ```
 
 `macs` are the hardware addresses that the program sends to, such as that of the network card of the
-guest. Nobody can prove who sent a magic packet, so it counts as automatic, see the next part.
+guest. Nobody can prove who sent a magic packet, so it counts as automatic, see
+[Not too often](#not-too-often).
+
+The front listens on UDP port 9. A program that sends to other ports needs them in `ports`. Moonlight
+sends to 9, 47009, 47998, 47999, 48000, 48002 and 48010:
+
+```toml
+[[front]]
+kind = "wol"
+name = "desktop-magic-packet"
+macs = ["00:00:5E:00:53:43"]
+ports = [9, 47009, 47998, 47999, 48000, 48002, 48010]
+guest = 4002
+allow = ["192.0.2.0/24"]
+```
+
+A packet that woke nothing is counted with its reason, and `hostnap status` shows the last one with
+its sender and the address it was for. A packet for the wrong address is found that way.
+
+## When the guest needs a card
+
+A guest with a passed-through graphics card needs the card for itself. While another guest holds
+it, the front's guest waits. With `claim` the front makes a [claim](gpu-claims.md) for the cards of
+its guest, in its own name:
+
+```toml
+[[host.gpu]]
+name = "card0"
+pci = "0000:03:00"
+guests = [4002, 4003]
+
+[[front]]
+kind = "tcp"
+name = "desktop"
+listen = "192.0.2.5:3389"
+target = "192.0.2.42:3389"
+guest = 4002
+claim = "4h"
+wake_on = "rdp"
+allow = ["192.0.2.0/24"]
+```
+
+The claim asks the guest that holds the card to shut down, waits until that guest itself says that
+it has stopped, and starts the front's guest. The front starts nothing while its claim works, and
+shows what the claim waits for. The rules of claims hold:
+
+- A holder that is not `reclaimable` is never asked. The claim fails and names it.
+- A holder that is paused is not asked either, because a shutdown request does not reach it. Resume
+  it in Proxmox.
+- A holder that is in use is waited for.
+- While hostnap only watches, no guest is shut down for a claim.
+- A guest with a passed-through device is not started when the memory the node has available is
+  less than the guest's memory and 2.5 GiB. A node that does not report the figure is not checked.
+
+`claim` is the time for which the card stays with the guest once it runs. It is not the length of a
+session. When it is over, an `on_demand` guest is asked to shut down once it has been quiet for five
+minutes, and the card goes back to the guest that gave it up.
+
+A claim that has not got its cards when nobody asks for the guest any more is given back. The holder
+keeps running, or is started again if it had already stopped.
+
+`claim` needs `guest`, and a `[[host.gpu]]` table that names the guest. Without `claim`, a busy card
+keeps the guest waiting.
 
 ## Not too often
 

@@ -10,14 +10,14 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import Any, Protocol
 
-from .. import holds
+from .. import claims, holds
 from ..config import FrontConfig, HostConfig, HttpFront, TcpFront, WolFront, WolPower
 from ..holds import WakeLimits
 from ..hooks import HookFailed, HookPassed, HookRunner
-from ..model import Blocker, GuestState, HookMoment, HostnapError, Kind, Unavailable
+from ..model import Blocker, GuestState, HookMoment, HostnapError, Kind, Refused, Unavailable
 from ..parts import Look
 from ..ports import Clock
-from ..store import Store, Tx, decode
+from ..store import FINAL_CLAIMS, Store, Tx, decode
 from .http import HttpListener
 from .limits import Limits
 from .listener import FrontStatus, Listener, RelayListener, Visit
@@ -58,7 +58,11 @@ class Fronts:
         self._limits = limits
         self._look: Look | None = None
         self._previous_mono = clock.monotonic()
-        self._starts = _GuestStarts(host, store, starter, hooks)
+        times: dict[int, float] = {}
+        for front in fronts:
+            if front.guest is not None and front.claim_s:
+                times.setdefault(front.guest, front.claim_s)     # the first front that names a time wins
+        self._starts = _GuestStarts(host, store, starter, hooks, times)
         self._guests = tuple(dict.fromkeys(front.guest for front in fronts if front.guest is not None))
         self.listeners = tuple(self._build(front, (rules or {}).get(front.name, HeaderRules()))
                                for front in fronts)
@@ -160,11 +164,12 @@ class _GuestStarts:
     survives a crash and never outlives the interest in it."""
 
     def __init__(self, host: HostConfig, store: Store, starter: GuestStarter,
-                 hooks: HookRunner | None = None) -> None:
+                 hooks: HookRunner | None = None, claim_times: Mapping[int, float] | None = None) -> None:
         self._host = host
         self._store = store
         self._starter = starter
         self._hooks = hooks
+        self._claim_times = claim_times or {}
         self._sent_at: dict[int, float] = {}      # monotonic, only to leave a start some time
 
     def advance(self, vmid: int, look: Look) -> tuple[bool, bool]:
@@ -182,11 +187,33 @@ class _GuestStarts:
             if guest is None:
                 self._give_up(tx, vmid, wish, f'Guest {vmid} does not exist on {self._host.name}.')
                 return False, False
-            obstacle = self._obstacle(tx, guest, look)
+            obstacle, card = self._obstacle(tx, guest, look)
+            claim = self._claim_of(tx, wish)
+            if claim is not None and claim.claim.state not in FINAL_CLAIMS:
+                obstacle = claim.note or obstacle       # the claim knows more than the front sees
             if obstacle != wish.get('busy', ''):
                 wish = {**{key: value for key, value in wish.items() if key != 'busy'},
                         **({'busy': obstacle} if obstacle else {})}
                 tx.put(guest_key(vmid), wish)
+            if 'claim' in wish:
+                # A claim of this wish is at work on the cards: it stops the holder and starts the
+                # guest. The front itself asks for nothing while it does.
+                if claim is not None and claim.claim.state == 'failed':
+                    self._give_up(tx, vmid, wish, claim.note)
+                    return False, False
+                if claim is None or claim.claim.state in FINAL_CLAIMS:
+                    tx.delete(guest_key(vmid))      # somebody released it, or its time is over
+                    self._sent_at.pop(vmid, None)
+                    self._forget_hooks(tx, vmid)
+                    return False, False
+                return False, True
+            if card and vmid in self._claim_times:
+                try:
+                    self._claim_card(tx, vmid, wish)
+                except Refused as refusal:
+                    self._give_up(tx, vmid, wish, f'{self._name(vmid)} got no card: {refusal}')
+                    return False, False
+                return False, True
             if obstacle or look.mono - self._sent_at.get(vmid, float('-inf')) < START_AGAIN_S:
                 return False, True
             if wish.get('starts', 0) >= MAX_STARTS:
@@ -241,6 +268,7 @@ class _GuestStarts:
         if wish['demand'] not in _live(tx):
             tx.delete(guest_key(vmid))
             self._forget_hooks(tx, vmid)
+            self._let_go(tx, wish)
             if wish.get('told'):
                 # Not started, but not missed either. An on-demand guest may now stay off for weeks.
                 tx.event('fault-cleared', f'Nobody asks for {self._name(vmid)} any more.',
@@ -271,25 +299,56 @@ class _GuestStarts:
         if not wish.get('told'):
             tx.event('guest-start-failed', f'{why} A front was asked for it.', {'guest': vmid})
 
-    def _obstacle(self, tx: Tx, guest: GuestState, look: Look) -> str:
-        """Why the guest cannot be started now, though it may be possible later."""
+    def _obstacle(self, tx: Tx, guest: GuestState, look: Look) -> tuple[str, bool]:
+        """Why the guest cannot be started now, though it may be possible later, and whether it is
+        a graphics card that it waits for. Only for a card is a claim of any use."""
         name = self._name(guest.vmid)
         if guest.lock:
-            return f'{name} has to wait: Proxmox is working on it ({guest.lock}).'
+            return f'{name} has to wait: Proxmox is working on it ({guest.lock}).', False
         if guest.status != 'stopped':
-            return f'{name} cannot be started now: Proxmox says "{guest.status}".'
+            return f'{name} cannot be started now: Proxmox says "{guest.status}".', False
         cards = {gpu.name: gpu.guests for gpu in self._host.gpus if guest.vmid in gpu.guests}
         running = {one.vmid for one in look.view.guests or () if one.status != 'stopped'}
         for card, users in cards.items():
             other = next((vmid for vmid in users if vmid in running), None)
             if other is not None:
-                return f'{name} has to wait: {self._name(other)} is using the graphics card {card}.'
+                return f'{name} has to wait: {self._name(other)} is using the graphics card {card}.', True
         for row in tx.query("SELECT gpus, owner, guest FROM claims WHERE state = 'preparing' "
                             "OR (state = 'granted' AND expires > ?)", tx.now):
             taken = cards.keys() & set(decode(row['gpus']))
             if taken and row['guest'] != guest.vmid:
-                return f'{name} has to wait: {row["owner"]} has claimed the graphics card {min(taken)}.'
-        return ''
+                return (f'{name} has to wait: {row["owner"]} has claimed the graphics card {min(taken)}.',
+                        True)
+        return '', False
+
+    def _claim_card(self, tx: Tx, vmid: int, wish: Mapping[str, Any]) -> None:
+        """One claim for this wish, so that the cards come from whoever holds them instead of the
+        guest waiting for ever. The request id is made from the demand, so one demand makes one
+        claim, however many looks come by it. Raises Refused if the claim cannot be made."""
+        cards = tuple(card.name for card in self._host.gpus if vmid in card.guests)
+        demand = holds.find_demand(tx, wish['demand']).demand
+        made = claims.acquire(tx, claims.ClaimRequest(
+            cards, demand.source, demand.reason, self._claim_times[vmid], guest=vmid,
+            op_id=f'front-{vmid}-{demand.id}'), self._host)
+        tx.put(guest_key(vmid), {**wish, 'claim': made.claim.id})
+
+    def _claim_of(self, tx: Tx, wish: Mapping[str, Any]) -> claims.ClaimStatus | None:
+        """The claim of this wish as it is now. None: the wish has none, or it is long over and
+        forgotten."""
+        if 'claim' not in wish:
+            return None
+        try:
+            return claims.find(tx, wish['claim'])
+        except Refused:
+            return None
+
+    def _let_go(self, tx: Tx, wish: Mapping[str, Any]) -> None:
+        """Nobody asks for the guest any more. A claim that has not got its cards yet is given
+        back, so that no holder is stopped for a guest nobody waits for. One that has them is left
+        alone: the guest is starting, and its time is the owner's setting."""
+        claim = self._claim_of(tx, wish)
+        if claim is not None and claim.claim.state in ('queued', 'preparing'):
+            claims.release(tx, claim.claim.id)
 
     def _name(self, vmid: int) -> str:
         known = self._host.guest(vmid)

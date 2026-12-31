@@ -49,28 +49,28 @@ class WolListener(Listener):
 
     def _take(self, sock: socket.socket) -> None:
         packet, (peer, _) = sock.recvfrom(2048)
-        reason = self._judge(packet, peer)
+        reason, mac = self._judge(packet, peer)
         if reason:
-            self._ignore(reason, peer)
+            self._ignore(reason, peer, about=mac or '')
 
-    def _judge(self, packet: bytes, peer: str) -> str:
-        """Wakes, or says why not."""
+    def _judge(self, packet: bytes, peer: str) -> tuple[str, str | None]:
+        """Why the packet was not acted on, and the address it is for when that is known."""
         if not self._allows(peer):
-            return 'source'
+            return 'source', None
         mac = magic_mac(packet)
         if mac is None:
-            return 'malformed'
+            return 'malformed', None
         if mac not in self._macs:
-            return 'other_address'
+            return 'other_address', mac
         try:
             if mac == self._host_mac and self._is_waking():
-                return 'own'       # our own broadcasts come back to us and must not ask for more
+                return 'own', mac       # our own broadcasts come back to us and must not ask for more
             self._desk.ask(f'a magic packet for {mac} from {peer}')
         except Refused:
-            return 'refused'
+            return 'refused', mac
         except HostnapError:
-            return 'store'
-        return ''
+            return 'store', mac
+        return '', None
 
     def _is_waking(self) -> bool:
         with self._store.read() as tx:

@@ -127,11 +127,14 @@ class Listener:
         found = ip_address(address.partition('%')[0])
         return any(found in network for network in self.front.allow)
 
-    def _ignore(self, reason: str, address: str) -> None:
+    def _ignore(self, reason: str, address: str, about: str = '') -> None:
+        """``about`` is what the ignored thing named beside its sender: a magic packet names the
+        machine it is for, and a packet for the wrong one is found by that."""
         with self._count_lock:
             self._ignored[reason] += 1
             if reason != 'passive':
-                self._last_ignored = f'{address}: {REASONS[reason]}'
+                sender = f'{address} (for {about})' if about else address
+                self._last_ignored = f'{sender}: {REASONS[reason]}'
 
     # -- the thread --
 

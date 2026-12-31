@@ -8,9 +8,10 @@ import unittest
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
+from typing import Any
 from unittest import mock
 
-from hostnap import holds
+from hostnap import claims, holds
 from hostnap.config import HookConfig, HostPort
 from hostnap.fronts import Fronts, State
 from hostnap.fronts.listener import Listener
@@ -29,7 +30,7 @@ from hostnap.model import (
     Unavailable,
 )
 from hostnap.ports import Finished
-from hostnap.store import encode
+from hostnap.store import decode, encode
 from tests.test_fronts_support import LOOPBACK, QUICK, FrontCase, read_all, until
 
 DESKTOP, RENDER = 4002, 4003
@@ -252,6 +253,211 @@ class Guests(FrontCase):
         self.fronts.blockers(blind)
         self.assertTrue(self.fronts.step(blind))
         self.assertEqual((self.starter.started, self.fronts.status()[0].state), ([], State.WAKING))
+
+
+class Switch(FrontCase):
+    """A front whose guest needs a graphics card that another guest holds. The front claims the
+    card, so the guest does not wait for ever; the claim is the one that stops the holder and
+    starts the guest."""
+
+    def want(self, claim_s: float | None = 600.0) -> None:
+        settings: dict[str, Any] = {'guest': DESKTOP, 'wake_on': 'connect'}
+        if claim_s is not None:
+            settings['claim_s'] = claim_s
+        self.front(self.tcp(self.service(), **settings))
+
+    def ask(self) -> None:
+        self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+
+    def seen(self, *guests: GuestState) -> State | None:
+        self.tick(guests)
+        return self.fronts.status()[0].state
+
+    def claims(self) -> list[dict[str, Any]]:
+        with self.store.read() as tx:
+            return [dict(row) for row in tx.query('SELECT * FROM claims ORDER BY rowid')]
+
+    def wish(self) -> dict[str, Any] | None:
+        with self.store.read() as tx:
+            return tx.get(guest_key(DESKTOP))
+
+    def set_claim(self, state: str, note: str = '') -> None:
+        with self.store.tx() as tx:
+            tx.execute('UPDATE claims SET state = ?, note = ?', state, note)
+
+    def test_a_front_claims_a_card_that_another_guest_holds(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        (claim,) = self.claims()
+        self.assertEqual(decode(claim['gpus']), ['card0'])
+        self.assertEqual((claim['guest'], claim['owner']), (DESKTOP, 'front:desktop'))
+        self.assertEqual(claim['state'], 'preparing')
+        self.assertTrue(claim['op_id'].startswith('front-4002-'))
+        self.assertEqual(self.wish()['claim'], claim['id'])
+        self.assertEqual(self.starter.started, [])       # the claim starts the guest, not the front
+
+    def test_the_claim_is_made_once_for_one_wish(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        busy = [guest(DESKTOP), guest(RENDER, 'running')]
+        for _ in range(3):
+            self.seen(*busy)
+            self.clock.jump(61)
+        self.assertEqual(len(self.claims()), 1)
+
+    def test_the_front_waits_while_its_claim_is_preparing(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.BUSY)
+        (claim,) = self.claims()
+        self.assertEqual(claim['state'], 'preparing')
+        self.assertIn('using the graphics card', self.fronts.status()[0].text)
+        self.assertEqual(self.starter.started, [])
+
+    def test_a_claim_that_fails_is_given_up_by_the_front(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.set_claim('failed', 'Guest 4003 (render) is running and uses card0.')
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.FAILED)
+        self.assertIn('Guest 4003 (render) is running and uses card0.',
+                      self.events('guest-start-failed')[0].text)
+        self.assertEqual(self.starter.started, [])
+
+    def test_a_released_claim_leaves_the_wish_gone(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.set_claim('released')
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertIsNone(self.wish())
+        self.assertEqual(self.events('guest-start-failed'), [])
+        self.assertEqual(self.starter.started, [])
+
+    def test_a_granted_claim_and_a_running_guest_end_the_wish(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertEqual(self.wish()['claim'], self.claims()[0]['id'])
+        self.set_claim('granted')
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertIsNotNone(self.wish())               # the claim has the cards; the guest is next
+        self.assertEqual(self.starter.started, [])      # the claim starts the guest, not the front
+        self.seen(guest(DESKTOP, 'running'), guest(RENDER, 'stopped'))
+        self.assertIsNone(self.wish())
+
+    def test_a_front_without_a_claim_time_waits_as_before(self) -> None:
+        self.want(claim_s=None)
+        self.ask()
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.BUSY)
+        self.assertEqual(self.claims(), [])
+        self.assertIn('using the graphics card', self.fronts.status()[0].text)
+
+    def test_a_guest_that_proxmox_works_on_makes_no_claim(self) -> None:
+        """A claim takes a card from the guest that holds it. Against a lock it is of no use."""
+        self.want()
+        self.ask()
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP, lock='backup'), guest(RENDER)), State.BUSY)
+        self.assertEqual(self.claims(), [])
+        self.assertIs(self.seen(guest(DESKTOP, 'paused'), guest(RENDER)), State.BUSY)
+        self.assertEqual(self.claims(), [])
+
+    def test_a_claim_that_cannot_be_made_fails_the_wish_and_says_why(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        taken = f'front-{DESKTOP}-{self.wish()["demand"]}'
+        with self.store.tx() as tx:
+            claims.acquire(tx, claims.ClaimRequest(('card0',), 'alice', 'a render job', 600.0,
+                                                   guest=DESKTOP, op_id=taken), self.host)
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.FAILED)
+        self.assertIn('got no card: This request id was already used',
+                      self.events('guest-start-failed')[0].text)
+        self.assertEqual([claim['owner'] for claim in self.claims()], ['alice'])
+        self.assertEqual(self.starter.started, [])
+
+    def nobody_asks(self, client: socket.socket) -> None:
+        client.close()
+        until(lambda: not self.fronts.status()[0].waiting)
+        with self.store.tx() as tx:
+            for demand in holds.live_demands(tx):
+                if demand.source.startswith('front:'):
+                    holds.withdraw(tx, demand.id)
+
+    def test_a_claim_without_its_cards_is_given_back_when_nobody_asks_any_more(self) -> None:
+        """Or the holder would be stopped, an hour later perhaps, for a guest nobody waits for."""
+        self.want()
+        client = self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertEqual(self.claims()[0]['state'], 'preparing')
+        self.nobody_asks(client)
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertIsNone(self.wish())
+        self.assertEqual(self.claims()[0]['state'], 'released')
+
+    def test_a_claim_that_has_its_cards_stays_when_nobody_asks_any_more(self) -> None:
+        """The guest is starting by then, and how long the card is its own is the owner's setting."""
+        self.want()
+        client = self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.set_claim('granted')
+        self.nobody_asks(client)
+        self.seen(guest(DESKTOP), guest(RENDER))
+        self.assertIsNone(self.wish())
+        self.assertEqual(self.claims()[0]['state'], 'granted')
+
+    def test_a_claim_whose_wait_is_over_fails_the_wish_before_anybody_recorded_it(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        with self.store.tx() as tx:
+            tx.execute('UPDATE claims SET expires = ?', tx.now - 1)
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.FAILED)
+        self.assertIn('It was not granted in time.', self.events('guest-start-failed')[0].text)
+
+    def test_a_claim_that_is_long_forgotten_ends_the_wish(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        with self.store.tx() as tx:
+            tx.execute('DELETE FROM claims')
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.assertIsNone(self.wish())
+        self.assertEqual(self.starter.started, [])
+
+    def test_the_front_says_what_its_claim_waits_for(self) -> None:
+        self.want()
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        self.set_claim('preparing', 'Guest 4003 (render) is shutting down to give up the card.')
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.BUSY)
+        self.assertEqual(self.fronts.status()[0].text,
+                         'Guest 4003 (render) is shutting down to give up the card.')
+
+    def test_the_claim_lasts_the_time_the_front_set(self) -> None:
+        self.want(claim_s=600.0)
+        self.ask()
+        self.wake()
+        self.seen(guest(DESKTOP), guest(RENDER, 'running'))
+        (claim,) = self.claims()
+        self.assertEqual(claim['ttl'], 600)
 
 
 class Program:

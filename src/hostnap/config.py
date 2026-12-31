@@ -921,6 +921,9 @@ class FrontConfig:
     name: str = _setting(_name, 'a name for status and events')
     allow: tuple[Network, ...] = _setting(_list_of(_network), 'who may use it; nobody else is answered')
     guest: int | None = _setting(_vmid, 'a guest to start as well', default=None)
+    claim_s: float | None = _setting(
+        _duration(MINUTE, DAY), 'how long a claim lasts when the guest needs a card that is busy; '
+        'left out, a busy card keeps the guest waiting', unit='duration', default=None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1488,6 +1491,7 @@ def _front_checks(path: str, front: FrontConfig, host: HostConfig) -> Iterator[_
     if front is _UNREAD:
         return
     yield _check_guests(f'{path}.guest', _present(front.guest), host)
+    yield _check_claim(path, front, host)
     if isinstance(front, RelayFront):
         yield _check_relay(path, front, host)
     if isinstance(front, TcpFront):
@@ -1502,6 +1506,19 @@ def _check_relay(path: str, front: RelayFront, host: HostConfig) -> _Check:
     if front.listen.host == host.address:
         yield Problem(f'{path}.listen', "is the host's own address",
                       'A front listens on the controller, which stays on.')
+
+
+def _check_claim(path: str, front: FrontConfig, host: HostConfig) -> _Check:
+    """A front claims the cards of the guest it starts, so there must be such a guest, and a card
+    that names it."""
+    if front.claim_s is None:
+        return
+    if front.guest is None:
+        yield Problem(f'{path}.claim', 'is set, but the front starts no guest',
+                      'Name the guest with "guest", or leave "claim" out.')
+    elif not any(front.guest in card.guests for card in host.gpus):
+        yield Problem(f'{path}.claim', f'is set, but no [[host.gpu]] entry names guest {front.guest}',
+                      'Name the guest in the "guests" of its card, or leave "claim" out.')
 
 
 def _check_connect(path: str, front: TcpFront) -> _Check:

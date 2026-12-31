@@ -865,6 +865,33 @@ class Fronts(Case):
         self.assert_refused(BASE + front % 'a' + front % 'b', 'front[2].macs')
         self.assertEqual(refused(BASE + front % 'a' + front % 'b' + 'ports = [7]\n'), ())
 
+    CARD = '[[host.gpu]]\nname = "card0"\npci = "03:00"\nguests = [4001]\n'
+
+    def test_a_front_can_claim_a_card_for_its_guest(self) -> None:
+        base, tcp = BASE + GUEST + self.CARD, TCP + 'guest = 4001\n'
+        self.assertIsNone(config.parse(base + tcp).fronts[0].claim_s)
+        self.assertEqual(config.parse(base + tcp + 'claim = "30m"\n').fronts[0].claim_s, 1800)
+        self.assertEqual(config.parse(base + tcp + 'claim = "2h"\n').fronts[0].claim_s, 7200)
+        wol = ('[[front]]\nkind = "wol"\nname = "magic"\nmacs = ["00:00:5E:00:53:01"]\n'
+               'allow = ["192.0.2.0/24"]\nguest = 4001\nclaim = "45m"\n')
+        self.assertEqual(config.parse(base + wol).fronts[0].claim_s, 2700)
+
+    def test_a_claim_needs_a_guest_and_a_card_that_names_it(self) -> None:
+        """A claim is for the cards of the guest the front starts. Without such a guest, or without
+        a card for it, the setting would never do anything, and nobody would learn why."""
+        self.assert_refused(BASE + TCP + 'claim = "30m"\n', 'front[1].claim')
+        self.assert_refused(BASE + GUEST + TCP + 'guest = 4001\nclaim = "30m"\n', 'front[1].claim')
+        other = '[[host.guest]]\nvmid = 4002\n'
+        self.assert_refused(BASE + GUEST + other + self.CARD + TCP + 'guest = 4002\nclaim = "30m"\n',
+                            'front[1].claim')
+        self.assertEqual(refused(BASE + GUEST + self.CARD + TCP + 'guest = 4001\nclaim = "30m"\n'), ())
+
+    def test_a_claim_is_a_time_between_a_minute_and_a_day(self) -> None:
+        text = BASE + GUEST + self.CARD + TCP + 'guest = 4001\nclaim = "%s"\n'
+        for claim in ('30s', '25h', '1d1h', 'soon', '-5m', '1e3s', ''):
+            with self.subTest(claim):
+                self.assert_refused(text % claim, 'front[1].claim')
+
 
 class Api(Case):
     TOKEN = f'[[api.token]]\nname = "x"\nrights = ["read"]\nsha256 = "{DIGEST}"\n'

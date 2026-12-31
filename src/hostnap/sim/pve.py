@@ -411,7 +411,9 @@ class PveApi:
         booted_at = world.host.booted_at if call.parts['node'] == world.host.name else None
         uptime = int(world.now - booted_at) if booted_at is not None else 8640000
         return {'uptime': uptime, 'cpu': 0.02, 'wait': 0, 'loadavg': ['0.15', '0.20', '0.18'],
-                'memory': {'total': 137438953472, 'used': 17179869184, 'free': 120259084288},
+                # This world has no page cache, so all the free memory is available.
+                'memory': {'total': 137438953472, 'used': 17179869184, 'free': 120259084288,
+                           'available': 120259084288},
                 'swap': {'total': 0, 'used': 0, 'free': 0},
                 'rootfs': {'total': 100861726720, 'used': 12884901888, 'avail': 82813388800,
                            'free': 87976824832},

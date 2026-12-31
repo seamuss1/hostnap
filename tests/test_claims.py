@@ -19,7 +19,7 @@ from hostnap.hooks import HookRunner
 from hostnap.model import Claim, HookMoment, Kind, Mode, Phase, Refused, Role
 from hostnap.parts import Look
 from hostnap.ports import Finished
-from hostnap.pve import Endpoint, PveClient
+from hostnap.pve import Endpoint, PveClient, PveView
 from hostnap.sim import invariants
 from hostnap.sim.controller import SimPorts, simulate
 from hostnap.sim.crash import Controller, Lifeline, Outage, When, every_cut, guard_store
@@ -603,6 +603,15 @@ class Preparing(ClaimsCase):
         self.assertIn(f'Guest {TRAINING}', failed.note)
         self.assertEqual(self.asked('shutdown'), [])
 
+    def test_a_paused_holder_is_refused_before_a_shutdown_is_asked_for(self) -> None:
+        """A paused VM does not answer ACPI, so asking it to shut down is for nothing, and its cards
+        stay pinned until somebody resumes it."""
+        self.world.guests[INFERENCE].paused = True
+        failed = self.run_until(self.acquire('card0', guest=DESKTOP), 'failed')
+        self.assertIn('ACPI shutdown will not reach it', failed.note)
+        self.assertIn('Resume it in Proxmox', failed.note)
+        self.assertEqual(self.asked('shutdown'), [])
+
     def configure(self, vmid: int, **changes: Any) -> None:
         """hostnap with other settings for one guest."""
         guests = tuple(replace(guest, **changes) if guest.vmid == vmid else guest
@@ -810,6 +819,67 @@ class Preparing(ClaimsCase):
         self.assertEqual((self.state(claim), self.asked('start')), ('preparing', []))
         self.assertIn('not part of its cluster', self.find(claim).note)
 
+    def test_a_start_that_would_not_fit_in_memory_is_refused(self) -> None:
+        """A guest with a passed-through device needs room for it and for the node. Without that
+        room the start is refused, and the claim fails rather than trying and failing."""
+        self.world.guests[TRAINING].memory_mib = 120_000      # more than the node can give
+        failed = self.run_until(self.acquire('card1', guest=TRAINING), 'failed')
+        self.assertIn('would not fit in the memory', failed.note)
+        self.assertEqual(self.asked('start'), [])
+
+    def test_a_shortage_that_passes_refuses_nothing(self) -> None:
+        """The node's figure is read before its guests are, so it may still count a guest that has
+        just stopped. The next looks know better, and only a shortage that stays refuses."""
+        real = self.process.pve.view
+        began = self.world.now
+
+        def short_at_first() -> PveView:
+            view = real()
+            return replace(view, memory_available=0) if self.world.now - began < 15 else view
+
+        with unittest.mock.patch.object(self.process.pve, 'view', short_at_first):
+            claim = self.acquire('card1', guest=TRAINING)
+            self.run_for(10)
+            self.assertIn('would not fit in the memory', self.find(claim).note)
+            self.run_until(claim, 'granted')
+        self.assertIn(TRAINING, self.running())
+
+    def test_the_memory_a_starting_guest_takes_is_not_held_against_it(self) -> None:
+        """A guest with a passed-through device takes its memory before Proxmox calls it running.
+        Once the start is asked for, the memory that is missing is its own."""
+        real = self.process.pve.view
+        asked_at: list[float] = []
+        seen: list[str] = []
+
+        def taken_by_the_start() -> PveView:
+            view = real()
+            if not self.asked('start'):
+                return view
+            asked_at.append(self.world.now)
+            between = self.world.now - asked_at[0] < 8      # its process is there, Proxmox says stopped
+            guests = tuple(replace(guest, status='stopped') if between and guest.vmid == TRAINING else guest
+                           for guest in view.guests or ())
+            seen.extend(guest.status for guest in guests if guest.vmid == TRAINING)
+            return replace(view, memory_available=0, guests=guests)
+
+        with unittest.mock.patch.object(self.process.pve, 'view', taken_by_the_start):
+            self.run_until(self.acquire('card1', guest=TRAINING), 'granted')
+        self.assertIn('stopped', seen)      # the claim did look while the guest was between the two
+        self.assertIn(TRAINING, self.running())
+
+    def test_a_memory_figure_that_cannot_be_read_never_refuses_a_start(self) -> None:
+        """The node does not have to say how much memory it can give. When it does not, a start is
+        still tried, also for a guest with a passed-through device and a large memory."""
+        self.world.guests[TRAINING].memory_mib = 120_000
+        real = self.process.pve.view
+
+        def blind() -> PveView:
+            return replace(real(), memory_available=None)
+
+        with unittest.mock.patch.object(self.process.pve, 'view', blind):
+            self.run_until(self.acquire('card1', guest=TRAINING), 'granted')
+        self.assertIn(TRAINING, self.running())
+
     def test_a_guest_that_is_going_down_is_not_what_the_claim_wanted(self) -> None:
         self.world.guests[INFERENCE].shutdown_s = 60
         for restart in (False, True):
@@ -834,6 +904,17 @@ class Preparing(ClaimsCase):
         self.world.mappings['capture'] = '0000:05:00.0'
         inference = self.world.guests[INFERENCE]
         inference.gpus = inference.held_gpus = ('mapping=render-card', 'mapping=capture')
+
+    def test_a_paused_holder_that_runs_for_another_claim_is_waited_for(self) -> None:
+        """The pause counts where the holder would be asked to shut down. One that runs for
+        somebody else's claim is not asked at all."""
+        self.with_a_capture_card()
+        first = self.run_until(self.acquire('card1', guest=INFERENCE), 'granted')
+        self.world.guests[INFERENCE].paused = True
+        second = self.acquire('card0', owner='bob')
+        self.run_for(300)
+        self.assertEqual((self.state(first), self.state(second)), ('granted', 'preparing'))
+        self.assertIn('it runs for the claim of alice', self.find(second).note)
 
     def test_the_guest_of_a_claim_is_never_shut_down_for_another(self) -> None:
         self.with_a_capture_card()

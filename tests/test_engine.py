@@ -1578,6 +1578,90 @@ class Reasons(EngineTest):
         lab.world.person_leaves(4001)
         lab.until(Phase.ASLEEP, HOUR + 15 * MINUTE)
 
+    def test_a_backup_and_a_backlog_each_keep_the_host_awake(self) -> None:
+        checks = ('[[host.check]]\nname = "backlog"\ncommand = ["/opt/backlog"]\nkind = "job"')
+        lab = self.lab(config(more=checks))
+        busy = False
+        lab.simulation.runner.programs['backlog'] = lambda *_: Finished(0, f'{{"busy": {str(busy).lower()}}}', '')
+        lab.world.person_works('vzdump', '4101', 15 * MINUTE)
+        lab.run(8 * MINUTE)
+        self.assertTrue(any(reason.kind is Kind.JOB and 'backup' in reason.text.lower()
+                            for reason in lab.engine.snapshot.reasons))
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        busy = True
+        lab.run(10 * MINUTE)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'check:backlog'}))
+        self.assertGreaterEqual(lab.engine.snapshot.idle_s, IDLE_S)
+        busy = False
+        lab.until(Phase.DRAINING, 2 * MINUTE)
+
+    def test_a_failed_job_check_holds_then_is_skipped_while_other_checks_still_run(self) -> None:
+        checks = '\n'.join(f'[[host.check]]\nname = "{name}"\ncommand = ["/opt/{name}"]\nkind = "job"'
+                           for name in ('offline', 'working'))
+        lab = self.lab(config(more=checks, idle='10m'))
+        failed, busy = False, False
+
+        def offline(*args):
+            return Finished(1, '', '') if failed else Finished(0, '{"busy": false}', '')
+
+        def working(*args):
+            return Finished(0, '{"busy": true}' if busy else '{"busy": false}', '')
+
+        lab.simulation.runner.programs.update(offline=offline, working=working)
+        lab.run(5 * MINUTE)
+        pending = lab.engine.snapshot.idle_s
+        failed = True
+        lab.run(MINUTE)
+        self.assertGreater(lab.engine.snapshot.idle_s, pending)
+        lab.run(HOUR - 2 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertEqual(lab.events('fault-tolerated'), [])
+        self.assertGreaterEqual(lab.engine.snapshot.idle_s, 10 * MINUTE)
+        busy = True
+        lab.run(15 * MINUTE)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')],
+                         ['check-failed:offline'])
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'check:working'}))
+        busy = False
+        lab.until(Phase.ASLEEP, 5 * MINUTE)
+
+    def test_a_fault_repaired_before_tolerance_clears_without_an_event(self) -> None:
+        lab = self.lab()
+        lab.part.found = [Blocker(Kind.FAULT, 'brief-fault', 'A check failed.')]
+        lab.run(10 * MINUTE)
+        self.assertIn('brief-fault', {fault.key for fault in lab.tx(Tx.faults)})
+        lab.part.found = [Blocker(Kind.JOB, 'temporary-job', 'A job is running.')]
+        lab.run(11 * MINUTE)
+        self.assertNotIn('brief-fault', {fault.key for fault in lab.tx(Tx.faults)})
+        self.assertEqual(lab.events('fault-tolerated') + lab.events('fault-cleared'), [])
+        lab.part.found = []
+        lab.until(Phase.ASLEEP)
+
+    def test_each_new_fault_gets_a_full_hour_after_another_is_tolerated(self) -> None:
+        lab = self.lab(config(check='5m', idle='30m', sleep=SLOWLY))
+        lab.part.found = [Blocker(Kind.FAULT, 'first', 'The first check failed.')]
+        self.assertTrue(lab.run(HOUR + MINUTE, lambda: bool(lab.events('fault-tolerated'))))
+        lab.part.found.append(Blocker(Kind.FAULT, 'second', 'The second check failed.'))
+        lab.run(HOUR - MINUTE)
+        first, second = lab.tx(Tx.faults)
+        self.assertIsNotNone(first.tolerated_at)
+        self.assertIsNone(second.tolerated_at)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        lab.until(Phase.ASLEEP, HOUR)
+        first, second = lab.tx(Tx.faults)
+        self.assertGreaterEqual(second.tolerated_at - second.first_seen, HOUR)
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')],
+                         ['first', 'second'])
+
+    def test_a_busy_job_is_never_tolerated_by_default(self) -> None:
+        lab = self.lab(config(check='5m', sleep=SLOWLY))
+        lab.part.found = [Blocker(Kind.JOB, 'active-job', 'A real job is running.')]
+        lab.run(2 * HOUR)
+        self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'active-job'}))
+        self.assertEqual(lab.events('fault-tolerated'), [])
+        lab.part.found = []
+        lab.until(Phase.DRAINING, 5 * MINUTE)
+
     def test_a_failing_step_is_reported_once_and_stops_nothing(self) -> None:
         lab = self.lab()
 

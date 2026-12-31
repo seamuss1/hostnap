@@ -418,7 +418,7 @@ class Probes:
             return
         yield Blocker(Kind.FAULT, f'check-failed:{check.name}',
                       f'Your check "{check.name}" {problem}. Try its command by hand, as the user that '
-                      'hostnapd runs as.')
+                      'hostnapd runs as.', {'preserve_idle': True} if check.kind is Kind.JOB else {})
 
     def _unread(self, view: HostView, what: str, sentence: str) -> Blocker:
         """The key follows what is missing. The causes are only quoted: they change from one look

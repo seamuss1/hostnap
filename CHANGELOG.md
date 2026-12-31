@@ -36,7 +36,8 @@ The first version.
   spent on it. `hostnap claim release` says what became of each piece it gave back, and exits with a
   non-zero code when one is unconfirmed.
 - Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that
-  sleeping now would lose something. A check can belong to one guest.
+  sleeping now would lose something. A check can belong to one guest. A `job` check that never stops
+  saying busy can be passed over after a while that you set (`stuck_after`).
 - Your own programs at fixed moments: a hook runs before the drain, before a guest is stopped or
   started, and after the wake, also before every such request that claims, fronts and idle stops
   send. Its exit status is its verdict, and a failure tells you.

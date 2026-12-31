@@ -335,6 +335,22 @@ class WrongValues(Case):
         guest = '[[host.guest]]\nvmid = 4999\n'
         self.assertEqual(config.parse(BASE + guest + check % 4999).host.checks[0].guest, 4999)
 
+    def test_only_a_job_can_be_called_stuck(self) -> None:
+        check = BASE + '[[host.check]]\nname = "x"\ncommand = ["/bin/x"]\n'
+        job = check + 'kind = "job"\n'
+        self.assertIsNone(config.parse(job).host.checks[0].stuck_after_s)
+        self.assertEqual(config.parse(job + 'stuck_after = "6h"\n').host.checks[0].stuck_after_s, 6 * 3600)
+        for text in (check, check + 'kind = "in_use"\n', check + 'kind = "unsafe"\n'):
+            self.assert_refused(text + 'stuck_after = "6h"\n', 'host.check[1].stuck_after')
+        self.assert_refused(job + 'stuck_after = "30m"\n', 'host.check[1].stuck_after')
+
+    def test_idle_stop_is_off_unless_it_is_set_and_takes_its_window_and_limit(self) -> None:
+        guest = BASE + GUEST + 'role = "on_demand"\n'
+        self.assertIsNone(config.parse(guest).host.guests[0].idle_stop_s)
+        found = config.parse(guest + 'idle_stop = "45m"\ntraffic_limit = 51200\n').host.guests[0]
+        self.assertEqual((found.vmid, found.idle_stop_s, found.traffic_limit), (4001, 2700, 51200))
+        self.assert_refused(guest + 'idle_stop = 0\n', 'host.guest[1].idle_stop')
+
     def test_idle_stop_belongs_to_an_on_demand_guest(self) -> None:
         self.assert_refused(BASE + GUEST + 'idle_stop = "15m"\n', 'host.guest[1].idle_stop')
         self.assert_refused(BASE + GUEST + 'role = "ignore"\nidle_stop = "15m"\n', 'host.guest[1].idle_stop')

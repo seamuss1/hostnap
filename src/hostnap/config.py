@@ -822,6 +822,10 @@ class CheckConfig:
                                 default=20.0)
     guest: int | None = _setting(_vmid, 'a guest that the program asks; it runs only while this guest does',
                                  default=None)
+    stuck_after_s: float | None = _setting(
+        _duration(HOUR, 7 * DAY), 'a job that is busy for this long without a break counts as stuck: it is '
+        'reported and no longer keeps the host on; only valid with kind = "job"', unit='duration',
+        default=None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1301,6 +1305,7 @@ def _checks(config: Config) -> Iterator[_Check]:
     yield _check_repeats('host.check', host.checks, 'name')
     for path, check in _numbered('host.check', host.checks):
         yield _check_guests(f'{path}.guest', _present(check.guest), host)
+        yield _check_stuck_after(path, check)
     yield _check_hook_repeats('host.hook', host.hooks)
     for path, hook in _numbered('host.hook', host.hooks):
         yield _check_hook(path, hook)
@@ -1415,6 +1420,15 @@ def _check_guests(path: str, vmids: Iterable[int], host: HostConfig) -> _Check:
     for vmid in vmids:
         if vmid not in known:
             yield Problem(path, f'names guest {vmid}, which has no [[host.guest]] entry')
+
+
+def _check_stuck_after(path: str, check: CheckConfig) -> _Check:
+    """Use and danger never wear off, however long they last."""
+    if check.stuck_after_s is None or check.stuck_after_s is _UNREAD or check.kind is _UNREAD:
+        return
+    if check.kind is not Kind.JOB:
+        yield Problem(f'{path}.stuck_after', f'is set for a check whose kind is "{check.kind}"',
+                      'Leave stuck_after out for this check, or give it kind = "job".')
 
 
 def _check_hook_repeats(path: str, hooks: Sequence[HookConfig]) -> _Check:

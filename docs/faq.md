@@ -117,6 +117,9 @@ kind = "job"
   until it is over.
 - If it fails or takes longer than 20 seconds, that counts as broken: it keeps the host on for an hour
   at most.
+- A job that hangs keeps the host on for as long as the check says `busy`. With `stuck_after = "6h"` a
+  `job` check that has said so for six hours without a break is reported and no longer counts. Leave it
+  out unless every honest run is much shorter: hostnap then switches the host off under the job.
 - With `guest = 4001` the program runs only while that guest does. A guest that is down has nobody to
   answer, and the question would count as broken every time.
 

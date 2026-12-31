@@ -51,6 +51,7 @@ TASK_WORDS = {'vzdump': 'a backup', 'qmigrate': 'a migration', 'vzmigrate': 'a m
 
 MEASURE_S = 50.0            # traffic is averaged over at least this, however fast the ticks come
 BEGINNINGS_IN_A_ROW = 3     # more without an idle interval between them are a defect and no restart
+SEEN_GAP_S = 600.0          # a job of a check that was not seen for longer is another one
 SETTLE_S = 60.0             # a task that has just ended may leave its traces in the same look
 ERRORS_LIMIT = 300
 
@@ -90,6 +91,7 @@ class Probes:
         self._meters = {guest.vmid: _Meter(guest.traffic_limit, sleep.sample_max_age_s, sleep.idle_s)
                         for guest in host.guests if guest.role is Role.SERVICE}
         self._leftovers: dict[str, tuple[str, float]] = {}      # by key: what it is, and since when
+        self._busy_runs: dict[str, tuple[float, float]] = {}    # by check: its first and last busy answer
         self.traffic: tuple[GuestTraffic, ...] = ()   # replaced as a whole; any thread may read it
 
     def blockers(self, look: Look) -> list[Blocker]:
@@ -114,6 +116,7 @@ class Probes:
             for meter in self._meters.values():
                 meter.forget()
             self._leftovers.clear()
+            self._busy_runs.clear()
         self.traffic = tuple(self._traffic_of(guest) for guest in self._host.guests
                              if guest.role is Role.SERVICE)
         unique: dict[str, Blocker] = {}
@@ -392,7 +395,11 @@ class Probes:
     def _own_checks(self, look: Look) -> Iterator[Blocker]:
         """All at once, so that a hung one delays the tick once and hides no other."""
         checks = [check for check in self._host.checks if _has_somebody_to_ask(check, look.view)]
-        rounds = [partial(_collected, f'check:{check.name}', partial(self._ask, check)) for check in checks]
+        asked = {check.name for check in checks}
+        for name in self._busy_runs.keys() - asked:
+            del self._busy_runs[name]       # its guest is down, and the job with it
+        rounds = [partial(_collected, f'check:{check.name}', partial(self._ask, check, look.mono))
+                  for check in checks]
         if len(rounds) > 1:
             with ThreadPoolExecutor(len(rounds)) as pool:
                 answers = list(pool.map(lambda ask: ask(), rounds))
@@ -405,7 +412,7 @@ class Probes:
             if not silent or look.phase is Phase.AWAKE:
                 yield answer
 
-    def _ask(self, check: CheckConfig) -> Iterator[Blocker]:
+    def _ask(self, check: CheckConfig, now: float) -> Iterator[Blocker]:
         """What the program printed is never repeated: nobody knows what is in it."""
         try:
             finished = self._runner.run(check.command, timeout_s=check.timeout_s)
@@ -414,7 +421,15 @@ class Probes:
         else:
             busy = _busy(finished)
             if busy is not None:
-                if busy:
+                if not busy:
+                    self._busy_runs.pop(check.name, None)
+                elif self._is_stuck(check, now):
+                    yield Blocker(Kind.FAULT, f'check-stuck:{check.name}',
+                                  f'Your check "{check.name}" has said for '
+                                  f'{format_duration(check.stuck_after_s or 0.0)} without a break that '
+                                  f'{self._host.name} is busy, so its job counts as stuck.',
+                                  fault_tolerance_s=0.0)
+                else:
                     says = 'must not sleep now' if check.kind is Kind.UNSAFE else 'is busy'
                     yield Blocker(check.kind, f'check:{check.name}',
                                   f'Your check "{check.name}" says that {self._host.name} {says}.')
@@ -435,6 +450,15 @@ class Probes:
         yield Blocker(Kind.FAULT, f'check-failed:{check.name}',
                       f'Your check "{check.name}" {problem}. Try its command by hand, as the user that '
                       'hostnapd runs as.', {'preserve_idle': True} if check.kind is Kind.JOB else {})
+
+    def _is_stuck(self, check: CheckConfig, now: float) -> bool:
+        """Whether one job has gone on for longer than its owner allows. Kept in memory: after a restart
+        it has the whole time again. A failed answer says nothing and leaves the clock alone."""
+        began, last = self._busy_runs.get(check.name, (now, now))
+        if now - last > SEEN_GAP_S:
+            began = now
+        self._busy_runs[check.name] = began, now
+        return check.stuck_after_s is not None and now - began >= check.stuck_after_s
 
     def _unread(self, view: HostView, what: str, sentence: str) -> Blocker:
         """The key follows what is missing. The causes are only quoted: they change from one look

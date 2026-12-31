@@ -823,6 +823,33 @@ class OwnCheckTest(unittest.TestCase):
         self.assertEqual(fault.kind, Kind.FAULT)
         self.assertTrue(fault.detail.get('preserve_idle'))
 
+    def test_every_run_of_a_job_has_its_own_time_before_it_counts_as_stuck(self) -> None:
+        answers = {'copies': '{"busy": true}'}
+        idle, failed = '{"busy": false}', Finished(1, '', '')
+        cases: tuple[tuple[str, Any, float, bool], ...] = (
+            ('without a break', '{"busy": true}', 60.0, True), ('one answer failed', failed, 60.0, True),
+            ('it was idle once', idle, 60.0, False), ('nobody looked', '{"busy": true}', 700.0, False))
+        for name, between, after, stuck in cases:
+            with self.subTest(name):
+                bench = Bench(check('copies', 'kind = "job"', 'stuck_after = "1h"'), programs=answers)
+                for _ in range(40):
+                    self.assertEqual(list(bench.look(view())), ['check:copies'])
+                bench.runner.programs['copies'] = between
+                bench.look(view(), after=after)
+                bench.runner.programs['copies'] = '{"busy": true}'
+                kinds = [next(iter(bench.look(view()).values())).kind for _ in range(20)]
+                self.assertEqual(kinds[-1], Kind.FAULT if stuck else Kind.JOB)
+                self.assertEqual(kinds[0], Kind.JOB)
+
+    def test_a_job_in_a_guest_that_went_down_is_over(self) -> None:
+        bench = Bench(MEDIA + check('copies', 'kind = "job"', 'stuck_after = "1h"', 'guest = 4001'),
+                      programs={'copies': '{"busy": true}'})
+        for _ in range(59):
+            bench.look(view(media()))
+        bench.look(view(media(status='stopped')))
+        for _ in range(10):
+            self.assertIn('check:copies', bench.look(view(media())))
+
     def test_a_guard_that_cannot_look_has_not_said_that_all_is_well(self) -> None:
         """A check for use that fails is broken, and stops counting after an hour. One that guards
         against a loss keeps the host on for as long as it gives no answer."""

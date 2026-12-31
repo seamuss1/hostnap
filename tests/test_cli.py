@@ -405,6 +405,22 @@ class Asking(Lab):
         released = self.run_cli('claim', 'release', ran.json['claim']['id'])
         self.assertIn('card0 has been given back', released.out)
 
+    def test_claim_release_cannot_confirm_a_missing_demand_record(self) -> None:
+        acquired = self.run_cli('claim', 'acquire', '--gpu', 'card0', '--ttl', '1h',
+                                '--reason', 'render', '--json')
+        self.assertEqual(acquired.code, 0, acquired.err)
+        claim = acquired.json['claim']
+        self.assertIn(claim['state'], ('queued', 'preparing'))
+        with self.app.store.tx() as tx:
+            demand = tx.query_one('SELECT id FROM demands WHERE source = ?', f'claim:{claim["id"]}')
+            self.assertIsNotNone(demand)
+            tx.execute('DELETE FROM demands WHERE id = ?', demand['id'])
+
+        released = self.run_cli('claim', 'release', claim['id'], '--json')
+        self.assertEqual(released.code, 1, released.err)
+        self.assertEqual(released.json['claim']['state'], 'released')
+        self.assertEqual(released.json['given'], [{'effect': 'demand', 'state': 'unconfirmed'}])
+
     def test_backups_by_hand_wait_for_the_result(self) -> None:
         ran = self.run_cli('backup', 'run', 'nightly', '--wait')
         self.assertEqual(ran.code, 0, ran.out)

@@ -37,7 +37,8 @@ from .claims import (
 from .config import BackupConfig, GuestConfig, HostConfig
 from .fronts.service import guest_key
 from .holds import live_demands
-from .model import KEEP_AWAKE_TAG, Blocker, GuestState, Mode, Role
+from .hooks import HookFailed, HookPassed, HookRunner
+from .model import KEEP_AWAKE_TAG, Blocker, GuestState, HookMoment, Mode, Role
 from .parts import Look
 from .pve import PveClient, Rejected, Unavailable
 from .store import Store, Tx
@@ -91,10 +92,13 @@ class _Pause:
 @dataclass(frozen=True)
 class _Intent:
     """That hostnap asked a guest to shut down. It holds no times that move with a clock; ``began``
-    tells the start of the guest from a later one by somebody else: see the function of that name."""
+    tells the start of the guest from a later one by somebody else: see the function of that name.
+    ``tries`` counts the asks of this idle run, and survives a restart, so that the hook of the
+    before-stop moment knows one ask from the next."""
     reported: bool = False            # somebody was told that the stop did not work
     began: tuple[float, float] | None = None
     given_up: bool = False            # every try was made, and the guest is left to its owner
+    tries: int = 0                    # asks of this idle run, one more than the last attempt number
 
 
 @dataclass(frozen=True)
@@ -117,15 +121,18 @@ class IdleStops:
 
     def __init__(self, store: Store, pve: PveClient, host: HostConfig, backup: BackupConfig, *,
                  visited: Callable[[int], bool] = lambda vmid: False,
-                 used_since: Callable[[int, float], bool] = lambda vmid, moment: False) -> None:
+                 used_since: Callable[[int, float], bool] = lambda vmid, moment: False,
+                 hooks: HookRunner | None = None) -> None:
         """``visited``: is a connection open to this guest through a wake front? One that is silent
         does not show in the guest's traffic. ``used_since``: was this guest used through a front
-        after the given monotonic moment?"""
+        after the given monotonic moment? ``hooks``: the owner's own programs at the fixed moments;
+        without them the guest is asked to shut down without asking."""
         self._store = store
         self._pve = pve
         self._host = host
         self._visited = visited
         self._used_since = used_since
+        self._hooks = hooks
         self._guests_of_jobs = guests_of_jobs(backup)
         self._traffic: dict[int, _Traffic] = {}
         self._asked: dict[int, _Asked] = {}
@@ -202,17 +209,35 @@ class IdleStops:
         if traffic.quiet_since is None or tick.look.mono - traffic.quiet_since < window:
             return _Progress.IDLE    # the window has not run, and the clock starts anew with every
                                      # reading that says nothing
-        return self._ask(guest, config, tick)
+        return self._ask(guest, config, tick, self._asks(guest.vmid, intent))
 
-    def _ask(self, guest: GuestState, config: GuestConfig, tick: _Tick) -> _Progress:
-        """Save the intent, then ask once. Never by force."""
+    def _asks(self, vmid: int, intent: _Intent | None) -> int:
+        """The number that tells this ask from the next one: the count of the tries so far. It
+        lives in the pauses of this process, and in the intent where a restart cannot lose it."""
+        if vmid in self._pauses:
+            return self._pauses[vmid].failures
+        return intent.tries if intent is not None else 0
+
+    def _ask(self, guest: GuestState, config: GuestConfig, tick: _Tick, asks: int) -> _Progress:
+        """The owner's program first, then save the intent, then ask once. Never by force."""
         vmid = guest.vmid
         traffic = self._traffic[vmid]
+        if self._hooks is not None:
+            # A verdict is for one ask of one idle run. The run is told by the moment the guest fell
+            # quiet: when somebody used the guest after the program passed, the next run has another
+            # moment, and the program runs again. After a restart the moment is another one as well.
+            run = int((traffic.quiet_since or 0.0) * 10)
+            verdict = self._hooks.step(HookMoment.BEFORE_STOP, vmid, f'idle:{vmid}', run * 100 + asks % 100)
+            if isinstance(verdict, HookFailed):
+                return self._failed(guest, verdict.reason, tick)   # as a request that was refused
+            if not isinstance(verdict, HookPassed) or verdict.ran:
+                return _Progress.SOON        # one program ran: the ask is in the next tick
         with self._store.tx() as tx:
             if vmid in _wanted(tx):
                 return _Progress.IDLE    # a claim arrived since this tick read the claims; it wins
             intent = _load_intent(tx, vmid) or _Intent()
-            tx.put(_intent_key(vmid), asdict(replace(intent, began=began(tick.look, guest))))
+            tx.put(_intent_key(vmid), asdict(replace(intent, began=began(tick.look, guest),
+                                                     tries=asks + 1)))
             tx.event('guest-idle-stop',
                      f'{self._called(guest)} has not been used for '
                      f'{_span(tick.look.mono - (traffic.quiet_since or 0.0))} and is asked to shut down.',
@@ -240,12 +265,13 @@ class IdleStops:
         with self._store.tx() as tx:
             intent = _load_intent(tx, vmid)
             told = intent is not None and intent.reported
-            if given_up:
-                # The giving up is remembered, so that a restart does not ask the guest again: the
-                # owner has been told, and hostnap leaves it to them until the guest goes or begins anew.
-                tx.put(_intent_key(vmid), asdict(replace(intent or _Intent(), reported=True, given_up=True)))
-            elif not told:
-                tx.put(_intent_key(vmid), asdict(replace(intent or _Intent(), reported=True)))
+            # The giving up is remembered, so that a restart does not ask the guest again: the
+            # owner has been told, and hostnap leaves it to them until the guest goes or begins anew.
+            # The count of tries stands in the intent, so that a restart tells one ask from the next.
+            tx.put(_intent_key(vmid), asdict(replace(intent or _Intent(), reported=True,
+                                                     given_up=given_up or (intent is not None
+                                                                            and intent.given_up),
+                                                     tries=failures)))
             if given_up or not told:
                 what_next = 'hostnap leaves it to you now.' if given_up else 'hostnap tries again later.'
                 tx.event('guest-stop-failed', f'{problem} {what_next}',
@@ -254,13 +280,18 @@ class IdleStops:
 
     def _settled(self, vmid: int, what: str) -> _Progress:
         """The guest is not running any more, or runs under a new boot: it is not hostnap's trouble
-        any more. Somebody who was told of it hears that it is over."""
+        any more. Somebody who was told of it hears that it is over, and the hook records of this
+        idle stop go with it."""
         self._forget(vmid)
         with self._store.tx() as tx:
             intent = _load_intent(tx, vmid)
             if intent is None:
+                if self._hooks is not None:
+                    self._hooks.forget(tx, None, f'idle:{vmid}')
                 return _Progress.IDLE
             tx.delete(_intent_key(vmid))
+            if self._hooks is not None:
+                self._hooks.forget(tx, None, f'idle:{vmid}')
             if intent.reported:
                 tx.event('fault-cleared', f'This is over: {self._called(vmid)} {what}',
                          {'key': stop_key(vmid), 'guest': vmid})
@@ -431,7 +462,8 @@ def _load_intent(tx: Tx, vmid: int) -> _Intent | None:
     began = saved.get('began')
     return _Intent(bool(saved.get('reported')),
                    None if began is None else (float(began[0]), float(began[1])),
-                   bool(saved.get('given_up')))
+                   bool(saved.get('given_up')),
+                   int(saved.get('tries', 0)))
 
 
 def _wanted(tx: Tx) -> frozenset[int]:

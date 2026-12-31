@@ -188,6 +188,7 @@ class TheLostResult(HooksCase):
         # The first run's result was lost with the controller. It is run again, and this time it ends.
         self.put('before-drain', None, '', 'gate', 'running', lost=0)
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 1)
@@ -195,12 +196,14 @@ class TheLostResult(HooksCase):
         # The second run's result is lost too. It is run again.
         self.put('before-drain', None, '', 'gate', 'lost', lost=1)
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 2)
 
         # The third loss ends it: the program is not run again, and the moment failed.
         self.put('before-drain', None, '', 'gate', 'lost', lost=2)
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertIsInstance(verdict, hooks.HookFailed)
         self.assertIn('lost its result', verdict.reason)
@@ -212,10 +215,12 @@ class TheAttempts(HooksCase):
         host = host_with(hook('before-drain', 'gate'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=1)
         self.assertEqual(self.record('before-drain', None, '', 'gate')['attempt'], 1)
         # A later attempt runs the program again, and its record replaces the old one.
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=2)
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 2)
@@ -225,6 +230,7 @@ class TheAttempts(HooksCase):
         host = host_with(hook('before-drain', 'gate'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(3, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=1)
         self.assertIsInstance(verdict, hooks.HookFailed)
         # The failure stands for its attempt, and for no other.
@@ -232,6 +238,7 @@ class TheAttempts(HooksCase):
         self.assertIsInstance(verdict, hooks.HookFailed)
         self.assertEqual(len(self.runner.calls), 1)
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=2)
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 2)
@@ -262,13 +269,16 @@ class TheAttempts(HooksCase):
         host = host_with(hook('before-drain', 'gate'))
         runner = self.runner_for(host)
         for attempt in range(1, 6):
+            runner.begin_tick()
             verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=attempt)
             self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 5)
         self.assertEqual(self.record('before-drain', None, '', 'gate')['lost'], 0)
         # Two results were lost and the third run ended well: the next attempt runs it again.
         self.put('before-drain', None, '', 'gate', 'running', lost=1)
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=6)
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=7)
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 7)
@@ -279,17 +289,21 @@ class TheAttempts(HooksCase):
         host = host_with(hook('before-drain', 'first'), hook('before-drain', 'second'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(0, '', ''), Finished(3, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=1)
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=1)
         with self.store.read() as tx:
             self.assertEqual([one.name for one in runner.failures(tx, HookMoment.BEFORE_DRAIN, None, '')],
                              ['second'])
         # The next attempt has run the first hook only: the failure of the second still stands.
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=2)
         with self.store.read() as tx:
             self.assertEqual([one.name for one in runner.failures(tx, HookMoment.BEFORE_DRAIN, None, '')],
                              ['second'])
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '', attempt=2)
         with self.store.read() as tx:
             self.assertEqual(runner.failures(tx, HookMoment.BEFORE_DRAIN, None, ''), ())
@@ -300,6 +314,7 @@ class TheTelling(HooksCase):
         host = host_with(hook('before-stop', 'gate', guest=4001))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(2, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
         told = [one for one in self.events() if one.cause == hooks.FAILED]
         self.assertEqual(len(told), 1)
@@ -313,6 +328,7 @@ class TheTelling(HooksCase):
         with self.store.tx() as tx:
             tx.delete(hooks.key('before-stop', 4001, 'o-1', 'gate'))
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-2')
         self.assertIsNone(self.record_marker('gate', 4001))
         ended = [one for one in self.events() if one.cause == 'fault-cleared']
@@ -323,6 +339,7 @@ class TheTelling(HooksCase):
         host = host_with(hook('before-drain', 'gate'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(2, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertIsNotNone(self.record_marker('gate'))
         # The engine's ledger writes the fault-cleared of this key when the fault goes. The runner
@@ -330,6 +347,7 @@ class TheTelling(HooksCase):
         with self.store.tx() as tx:
             tx.delete(hooks.key('before-drain', None, '', 'gate'))
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertIsNone(self.record_marker('gate'))
         self.assertNotIn('fault-cleared', self.causes())
@@ -345,8 +363,10 @@ class TheTelling(HooksCase):
         host = host_with(hook('before-stop', 'gate'))     # a hook without guest, for every guest
         runner = self.runner_for(host)
         self.runner.answers = [Finished(2, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4101, 'o-1')
         self.assertIsNotNone(self.record_marker('gate', 4001))
         self.assertIsNone(self.record_marker('gate', 4101))
@@ -357,6 +377,7 @@ class TheTelling(HooksCase):
         with self.store.tx() as tx:
             tx.delete(hooks.key('before-stop', 4001, 'o-1', 'gate'))
         self.runner.answers = [Finished(2, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-2')
         self.assertEqual(len([one for one in self.events() if one.cause == hooks.FAILED]), 1)
 
@@ -364,6 +385,7 @@ class TheTelling(HooksCase):
         with self.store.tx() as tx:
             tx.delete(hooks.key('before-stop', 4001, 'o-2', 'gate'))
         self.runner.answers = [Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-3')
         ended = [one for one in self.events() if one.cause == 'fault-cleared']
         self.assertEqual(len(ended), 1)
@@ -398,10 +420,12 @@ class TheGuestsAndTheOrder(HooksCase):
         host = host_with(hook('before-stop', 'first'), hook('before-stop', 'second'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(0, '', ''), Finished(0, '', '')]
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
         self.assertIsInstance(verdict, hooks.HookAgain)         # one ran, the other is still to come
         self.assertEqual(len(self.runner.calls), 1)
         self.assertEqual(self.runner.calls[0][0], ('/usr/local/bin/my-hook',))
+        runner.begin_tick()
         verdict = runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
         self.assertIsInstance(verdict, hooks.HookPassed)
         self.assertEqual(len(self.runner.calls), 2)
@@ -413,6 +437,40 @@ class TheGuestsAndTheOrder(HooksCase):
         verdict = runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
         self.assertIsInstance(verdict, hooks.HookFailed)
         self.assertEqual(len(self.runner.calls), 1)            # the second was not run
+
+    def test_a_second_hook_of_the_tick_runs_nothing_whatever_asks_for_it(self) -> None:
+        """One hook program runs in one tick, in the whole of hostnap: whoever asks, the engine or
+        one of its parts, a second program of the same tick is not run. The step answers
+        ``HookAgain``, and the caller acts in the next tick, after ``begin_tick``."""
+        host = host_with(hook('before-stop', 'gate'))
+        runner = self.runner_for(host)
+        self.runner.answers = [Finished(0, '', ''), Finished(0, '', '')]
+        runner.begin_tick()
+        verdict = runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
+        self.assertIsInstance(verdict, hooks.HookPassed)
+        self.assertTrue(verdict.ran)
+        self.assertEqual(len(self.runner.calls), 1)
+
+        # A verdict that stands is answered without running anything.
+        verdict = runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
+        self.assertIsInstance(verdict, hooks.HookPassed)
+        self.assertFalse(verdict.ran)
+        self.assertEqual(len(self.runner.calls), 1)
+
+        # Another hook, in the same tick: no program runs and no record is made; the caller comes
+        # again in the next tick.
+        verdict = runner.step(HookMoment.BEFORE_STOP, 4101, 'o-1')
+        self.assertIsInstance(verdict, hooks.HookAgain)
+        self.assertEqual(len(self.runner.calls), 1)
+        self.assertIsNone(self.record('before-stop', 4101, 'o-1', 'gate'))
+
+        # In the next tick it runs.
+        runner.begin_tick()
+        verdict = runner.step(HookMoment.BEFORE_STOP, 4101, 'o-1')
+        self.assertIsInstance(verdict, hooks.HookPassed)
+        self.assertTrue(verdict.ran)
+        self.assertEqual(len(self.runner.calls), 2)
+        self.assertEqual(self.record('before-stop', 4101, 'o-1', 'gate')['state'], 'done')
 
     def test_the_program_is_told_what_it_is_by_environment_alone(self) -> None:
         host = host_with(hook('before-stop', 'gate', guest=4001))
@@ -455,8 +513,11 @@ class TheRecords(HooksCase):
                          hook('before-drain', 'drain-gate'))
         runner = self.runner_for(host)
         self.runner.answers = [Finished(0, '', ''), Finished(0, '', ''), Finished(0, '', '')]
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_STOP, 4001, 'o-1')
+        runner.begin_tick()
         runner.step(HookMoment.AFTER_WAKE, None, 'o-1')
+        runner.begin_tick()
         runner.step(HookMoment.BEFORE_DRAIN, None, '')
         self.assertEqual(self.hook_rows(),
                          ['hook::before-drain::drain-gate', 'hook:o-1:after-wake::wake-gate',

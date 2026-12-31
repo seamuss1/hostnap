@@ -96,6 +96,9 @@ def _sentence(hook: HookConfig, detail: str) -> str:
 class HookRunner:
     """Runs the hook programs of one host, one in a tick, and keeps their records.
 
+    The engine calls ``begin_tick`` at the start of every tick, and the parts that start or stop
+    guests ask the same runner. One program runs in one tick, whoever asks.
+
     ``step`` is the one question the engine asks; it answers with one of ``HookPassed``,
     ``HookAgain`` and ``HookFailed``. A hook whose record says ``done`` or ``failed`` is not run
     again for the same attempt: a verdict stands until the attempt is over. A record of another
@@ -113,6 +116,13 @@ class HookRunner:
         self._host = host
         self._runner = runner
         self._store = store
+        self._spent = False        # a program ran in this tick already
+
+    def begin_tick(self) -> None:
+        """One hook program runs in one tick, in the whole of hostnap. The engine calls this at the
+        start of a tick. After a program has run in this tick, ``step`` runs no other program: it
+        answers ``HookAgain``, and the caller comes again in the next tick."""
+        self._spent = False
 
     def hooks_of(self, moment: HookMoment, guest: int | None) -> tuple[HookConfig, ...]:
         """The hooks of one moment, in configuration order. A hook without ``guest`` runs for every
@@ -146,7 +156,11 @@ class HookRunner:
                     return HookFailed(hook, _sentence(hook, saved.detail))
                 else:
                     continue
+            if self._spent:
+                return HookAgain()    # one program ran in this tick: come again in the next one
             ran = self._run(moment, guest, op, hook, saved, attempt)
+            if saved is None or saved.lost < 2:
+                self._spent = True    # a program ran; nothing else runs in this tick
             if ran.state == 'failed':
                 return HookFailed(hook, _sentence(hook, ran.detail), ran=True)
             return HookAgain() if number + 1 < len(hooks) else HookPassed(ran=True)

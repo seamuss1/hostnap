@@ -5,16 +5,30 @@ from __future__ import annotations
 import socket
 import threading
 import unittest
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from unittest import mock
 
 from hostnap import holds
-from hostnap.config import HostPort
+from hostnap.config import HookConfig, HostPort
 from hostnap.fronts import Fronts, State
 from hostnap.fronts.listener import Listener
 from hostnap.fronts.service import Desk, _SharedProbe, guest_key
-from hostnap.model import GuestState, HostnapError, HostView, Kind, Phase, Power, Refused, Unavailable
+from hostnap.hooks import HookRunner
+from hostnap.model import (
+    Blocker,
+    GuestState,
+    HookMoment,
+    HostnapError,
+    HostView,
+    Kind,
+    Phase,
+    Power,
+    Refused,
+    Unavailable,
+)
+from hostnap.ports import Finished
 from hostnap.store import encode
 from tests.test_fronts_support import LOOPBACK, QUICK, FrontCase, read_all, until
 
@@ -238,6 +252,95 @@ class Guests(FrontCase):
         self.fronts.blockers(blind)
         self.assertTrue(self.fronts.step(blind))
         self.assertEqual((self.starter.started, self.fronts.status()[0].state), ([], State.WAKING))
+
+
+class Program:
+    """The owner's hook program. ``codes``: the exit codes in order, the last of them for every call
+    after them; change it between calls. Every call is counted."""
+    def __init__(self, *codes: int) -> None:
+        self.codes = codes or (0,)
+        self.calls = 0
+
+    def run(self, argv, *, stdin: str = '', env=None, timeout_s: float = 20.0) -> Finished:
+        code = self.codes[min(self.calls, len(self.codes) - 1)]
+        self.calls += 1
+        return Finished(code, '', '')
+
+
+class TheOwnersProgram(FrontCase):
+    """A front that names a guest, and the owner's program before its start."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.program = Program()
+        self.hooks = HookRunner(replace(self.host, hooks=(
+            HookConfig(moment=HookMoment.BEFORE_START, name='start-gate',
+                       command=('/usr/local/bin/hook',)),)), self.program, self.store)
+        self.front(self.tcp(self.service(), guest=DESKTOP, wake_on='connect'), hooks=self.hooks)
+
+    def ask(self) -> None:
+        self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+
+    def seen(self, *guests: GuestState) -> State | None:
+        self.tick(guests)
+        return self.fronts.status()[0].state
+
+    def tick(self, guests: Sequence[GuestState] | None = None) -> list[Blocker]:
+        self.hooks.begin_tick()        # as the engine does at the start of every tick
+        return super().tick(guests)
+
+    def hook_rows(self) -> list[str]:
+        with self.store.read() as tx:
+            return sorted(row['key'] for row in tx.query("SELECT key FROM meta WHERE key LIKE 'hook:%'"))
+
+    def test_the_hook_runs_before_the_start_request(self) -> None:
+        """The program runs first; the start goes in the next tick, which looks at the host again
+        before it acts."""
+        self.ask()
+        self.wake()
+        self.tick([guest(DESKTOP)])
+        self.assertEqual((self.program.calls, self.starter.started), (1, []))
+        self.assertIs(self.seen(guest(DESKTOP)), State.WAKING)
+        self.assertEqual(self.starter.started, [DESKTOP])
+
+    def test_a_failing_hook_is_tried_three_times_and_then_given_up_with_its_sentence(self) -> None:
+        """A failure counts as a start that did not work: the next one comes after a minute, and
+        after three of them the wish is given up with the sentence of the hook."""
+        self.program.codes = (1,)
+        self.ask()
+        self.wake()
+        for _ in range(3):
+            self.tick([guest(DESKTOP)])
+            self.clock.jump(61)
+        self.assertEqual((self.starter.started, self.program.calls), ([], 3))
+        self.assertIs(self.seen(guest(DESKTOP)), State.FAILED)
+        self.assertIn('Your hook "start-gate"', self.events('guest-start-failed')[0].text)
+        self.assert_nobody_left()                           # waiting is no use any more
+
+    def test_a_hook_that_fails_once_then_passes_starts_the_guest(self) -> None:
+        self.program.codes = (1, 0)
+        self.ask()
+        self.wake()
+        self.tick([guest(DESKTOP)])                         # the program fails: a start is missed
+        self.clock.jump(61)
+        self.tick([guest(DESKTOP)])                         # it runs again, and this time it passes
+        self.assertEqual((self.starter.started, self.program.calls), ([], 2))
+        self.tick([guest(DESKTOP)])                         # the start goes in the next tick
+        self.assertEqual((self.starter.started, self.program.calls), ([DESKTOP], 2))
+        self.seen(guest(DESKTOP, 'running'))
+        self.assertEqual([event.detail for event in self.events('guest-started')], [{'guest': DESKTOP}])
+
+    def test_the_records_go_with_the_wish(self) -> None:
+        """The wish ends when the guest runs for it; its hook records go with it, so the ``meta``
+        table does not grow."""
+        self.ask()
+        self.wake()
+        self.tick([guest(DESKTOP)])                         # the program runs
+        self.tick([guest(DESKTOP)])                         # the guest is started for the wish
+        self.assertEqual((self.starter.started, len(self.hook_rows())), ([DESKTOP], 1))
+        self.seen(guest(DESKTOP, 'running'))                # the wish ends: the guest runs
+        self.assertEqual(self.hook_rows(), [])
 
 
 class LongWaits(FrontCase):

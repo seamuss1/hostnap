@@ -37,11 +37,13 @@ from .holds import (
     checked_reason,
     new_id,
 )
+from .hooks import HookFailed, HookPassed, HookRunner
 from .model import (
     KEEP_AWAKE_TAG,
     Blocker,
     Claim,
     GuestState,
+    HookMoment,
     HostnapError,
     Kind,
     Mode,
@@ -462,13 +464,16 @@ class Claims:
     name = 'claims'
 
     def __init__(self, store: Store, pve: PveClient, host: HostConfig, backup: BackupConfig,
-                 visited: Callable[[int], bool] = lambda vmid: False) -> None:
+                 visited: Callable[[int], bool] = lambda vmid: False,
+                 hooks: HookRunner | None = None) -> None:
         """``visited``: is a connection open to this guest through a wake front? One that is silent
-        does not show in the guest's traffic."""
+        does not show in the guest's traffic. ``hooks``: the owner's own programs at the fixed
+        moments; without them the claim starts and stops without asking."""
         self._store = store
         self._pve = pve
         self._host = host
         self._visited = visited
+        self._hooks = hooks
         self._limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)
         self._guests_of_jobs = guests_of_jobs(backup)
         self._asked: dict[tuple[str, str], _Asked] = {}     # (claim, 'start:4001')
@@ -804,10 +809,11 @@ class Claims:
                          'a claim.', {'guest': vmid})
         return _Progress.ACTED
 
-    @staticmethod
-    def _undone(tx: Tx, job: _Job, work: _Work) -> None:
+    def _undone(self, tx: Tx, job: _Job, work: _Work) -> None:
         if work.undone:
             tx.delete(_WORK + job.claim.id)
+            if self._hooks is not None:      # the claim has ended; its hook records go with it
+                self._hooks.forget(tx, None, f'claim:{job.claim.id}')
         else:
             _save_work(tx, job.claim.id, work)
 
@@ -848,6 +854,12 @@ class Claims:
         times = last.times + 1 if last else 1
         if times > START_TRIES:
             return _Progress.ACTED, f'{self._called(guest)} was started {START_TRIES} times and does not run.'
+        if self._hooks is not None:
+            verdict = self._hooks.step(HookMoment.BEFORE_START, guest.vmid, f'claim:{job.claim.id}', times)
+            if isinstance(verdict, HookFailed):
+                return _Progress.ACTED, verdict.reason      # as a request that Proxmox refused
+            if not isinstance(verdict, HookPassed) or verdict.ran:
+                return _Progress.SOON, ''                   # one program ran: the start is next tick
         upid = None
         try:
             upid = self._pve.start_guest(guest.vmid, guest.type)
@@ -871,6 +883,12 @@ class Claims:
     def _shut_down(self, job: _Job, guest: GuestState, tick: _Tick) -> str:
         """Ask once. The text says why that is not possible."""
         key = (job.claim.id, f'stop:{guest.vmid}')
+        if self._hooks is not None:
+            verdict = self._hooks.step(HookMoment.BEFORE_STOP, guest.vmid, f'claim:{job.claim.id}')
+            if isinstance(verdict, HookFailed):
+                return verdict.reason        # as a request that Proxmox refused
+            if not isinstance(verdict, HookPassed) or verdict.ran:
+                return ''                    # one program ran: the request is next tick
         try:
             self._pve.shutdown_guest(guest.vmid, guest.type, self._stop_timeout(guest))
         except Rejected as error:

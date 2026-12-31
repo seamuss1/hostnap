@@ -161,18 +161,20 @@ def _join(config: Config, ports: Ports, store: Store, pve: PveClient, driver: Dr
     probes = Probes(host, runner=ports.runner, panel=panel, token_id=pve.token_id,
                     drilled=lambda: drilled(store, panel))
     # The fronts and the engine need each other, and claims ask the fronts. All of these calls come
-    # only after everything has been built.
-    claims = Claims(store, pve, host, config.backup, visited=lambda vmid: fronts.is_visited(vmid))
+    # only after everything has been built. One HookRunner for the engine and its parts: one hook
+    # program runs in one tick, in the whole of hostnap, whoever sends the start or the stop.
+    hooks = HookRunner(host, ports.runner, store)
+    claims = Claims(store, pve, host, config.backup, visited=lambda vmid: fronts.is_visited(vmid),
+                    hooks=hooks)
     idle_stops = IdleStops(store, pve, host, config.backup, visited=lambda vmid: fronts.is_visited(vmid),
-                           used_since=lambda vmid, moment: fronts.used_since(vmid, moment))
+                           used_since=lambda vmid, moment: fronts.used_since(vmid, moment), hooks=hooks)
     backup = BackupWindow(config.backup, store, clock, pve, ports.runner, limits,
                           autostart_grace_s=host.wake.autostart_grace_s)
     fronts = Fronts(config.fronts, host, store, clock, pve, lambda: engine.nudge(),
-                    rules=_header_rules(config))
+                    rules=_header_rules(config), hooks=hooks)
     # Fronts come after the claims: a claim that takes a card in this tick is seen by a front that
     # would start another guest on it. Idle stops come after the fronts: a guest that a front
     # started in this tick is not looked at again in this one.
-    hooks = HookRunner(host, ports.runner, store)
     engine = Engine(config, store, clock, pve, panel, [probes, claims, backup, fronts, idle_stops], ssh=ssh,
                     hooks=hooks)
     return App(config, clock, store, pve, panel, probes, claims, backup, fronts, idle_stops,

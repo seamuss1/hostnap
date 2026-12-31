@@ -6,15 +6,18 @@ import tempfile
 import unittest
 import unittest.mock
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from hostnap import claims, holds, idle_stop
-from hostnap.config import HostConfig, parse
+from hostnap.config import HookConfig, HostConfig, parse
 from hostnap.fronts.service import guest_key
+from hostnap.hooks import HookRunner
 from hostnap.idle_stop import IdleStops
-from hostnap.model import Mode, Phase
+from hostnap.model import HookMoment, Mode, Phase
 from hostnap.parts import Look
+from hostnap.ports import Finished
 from hostnap.probes import CONSOLES
 from hostnap.pve import Endpoint, PveClient
 from hostnap.sim import invariants
@@ -72,23 +75,31 @@ max_runtime = "1h"
 ''')
 IN_MEMORY = '/dev/shm' if Path('/dev/shm').is_dir() else None   # every commit syncs the disk
 
+# The same host with the owner's program before an idle on-demand guest is stopped.
+HOOKED = replace(CONFIG.host, hooks=(
+    HookConfig(moment=HookMoment.BEFORE_STOP, name='idle-gate', command=('/usr/local/bin/hook',)),
+))
+
 
 class Process:
     """As much of the daemon as the idle policy needs: the host is on, and the part does its step."""
 
     def __init__(self, ports: SimPorts, path: Path, token: Any, mode: Mode,
-                 host: HostConfig = CONFIG.host) -> None:
+                 host: HostConfig = CONFIG.host, *, with_hooks: bool = False) -> None:
         self.clock, self.mode = ports.clock, mode
         self.store = Store(path, ports.clock)
         self.pve = PveClient('titan', [Endpoint('atlas', ports.pve)],
                              f'{token.user}!{token.tokenid}={token.secret}', ports.clock)
-        self.part = IdleStops(self.store, self.pve, host, CONFIG.backup)
+        self.hooks = HookRunner(host, ports.runner, self.store) if with_hooks else None
+        self.part = IdleStops(self.store, self.pve, host, CONFIG.backup, hooks=self.hooks)
         self.soon = False
 
     def look(self) -> Look:
         return Look(self.pve.view(), Phase.AWAKE, self.clock.now(), self.clock.monotonic(), self.mode)
 
     def tick(self) -> float:
+        if self.hooks is not None:
+            self.hooks.begin_tick()        # as the engine does at the start of every tick
         look = self.look()
         self.part.blockers(look)        # the engine asks for them in every tick, whatever the phase
         self.soon = self.part.step(look)
@@ -533,6 +544,87 @@ class WhenTheGuestWillNotGo(IdleCase):
         asks = len(self.asked('shutdown'))
         self.run_for(900, lambda: len(self.asked('shutdown')) > asks)
         self.assertEqual(len(self.asked('shutdown')), asks + 1, 'the new run asks again')
+
+
+class TheOwnersProgram(IdleCase):
+    """An on-demand guest that has fallen idle, with the owner's program before the stop."""
+
+    verdict = 0       # the exit code of the program: 0 is "done", anything else the failure
+
+    def start(self) -> None:
+        self.simulation = simulate(self.world)
+
+        def program(argv, stdin, env):
+            self.world.note(Actor.CONTROLLER, 'hook.ran', env.get('HOSTNAP_GUEST', ''))
+            return Finished(self.verdict, '', '')
+
+        self.simulation.runner.programs['hook'] = program
+        self.process = Process(self.simulation.ports(), self.path, self.simulation.pve.tokens[0],
+                               self.mode, HOOKED, with_hooks=True)
+
+    def hook_rows(self) -> list[str]:
+        with self.process.store.read() as tx:
+            return sorted(row['key'] for row in tx.query("SELECT key FROM meta WHERE key LIKE 'hook:%'"))
+
+    def test_the_hook_runs_before_the_intent_is_saved(self) -> None:
+        """Until the program has passed, nothing is saved and nobody is told of an ask. The ask is
+        in the next tick, which looks at the host again before it acts."""
+        self.assertTrue(self.run_for(900, lambda: bool(self.world.entries('hook.ran'))))
+        self.assertEqual(self.intents(), [])
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertEqual(self.events('guest-idle-stop'), [])
+        self.assertTrue(self.run_for(120, lambda: self.asked('shutdown')))
+        order = [one.what for one in self.world.ledger]
+        self.assertLess(order.index('hook.ran'), order.index('guest.shutdown'))
+
+    def test_a_failing_hook_leaves_the_guest_running(self) -> None:
+        """As a request that was refused: the guest is not stopped, nothing is told of an ask, and
+        the trouble is on the failed-ask path."""
+        self.verdict = 1
+        self.assertTrue(self.run_for(900, lambda: bool(self.events('guest-stop-failed'))))
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertEqual(self.events('guest-idle-stop'), [])
+        self.assertEqual(self.intents(), [DESKTOP], 'the intent remembers the failed ask')
+        self.assertTrue(self.world.guests[DESKTOP].running)
+        self.assertIn('Your hook "idle-gate"', self.events('guest-stop-failed')[0])
+
+    def test_a_person_who_arrives_while_the_hook_runs_is_seen_before_the_request(self) -> None:
+        """The tick after the program looks again: the guest is in use, and is not asked."""
+        def program(argv, stdin, env):
+            self.world.person_arrives(DESKTOP)
+            return Finished(0, '', '')
+
+        self.simulation.runner.programs['hook'] = program
+        self.assertTrue(self.run_for(900, lambda: bool(self.world.entries('person.arrives'))))
+        self.world.advance(60)                      # the next look is a minute later
+        self.run_for(600)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertIn('in use', self.why())
+
+    def test_a_verdict_is_for_one_idle_run_only(self) -> None:
+        """The program passed, and then a person used the guest, so it was not asked. When the guest
+        falls idle again, the program runs again before it is asked."""
+        def program(argv, stdin, env):
+            self.world.note(Actor.CONTROLLER, 'hook.ran', env.get('HOSTNAP_GUEST', ''))
+            if len(self.world.entries('hook.ran')) == 1:
+                self.world.person_arrives(DESKTOP)
+            return Finished(0, '', '')
+
+        self.simulation.runner.programs['hook'] = program
+        self.assertTrue(self.run_for(900, lambda: bool(self.world.entries('person.arrives'))))
+        self.world.advance(60)
+        self.run_for(300)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.world.person_leaves(DESKTOP)
+        self.assertTrue(self.run_for(3600, lambda: bool(self.asked('shutdown'))))
+        self.assertEqual(len(self.world.entries('hook.ran')), 2, 'the old verdict was used for a new run')
+
+    def test_the_records_go_when_the_stop_is_settled(self) -> None:
+        self.assertTrue(self.run_for(900, lambda: bool(self.asked('shutdown'))))
+        self.assertTrue(self.hook_rows(), 'the record of the ask stands while the guest goes')
+        self.run_for(600, lambda: self.intents() == [])
+        self.assertEqual(self.intents(), [])
+        self.assertEqual(self.hook_rows(), [])
 
 
 class Restarts(IdleCase):

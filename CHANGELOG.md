@@ -18,7 +18,8 @@ The first version.
 - Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that
   sleeping now would lose something. A check can belong to one guest.
 - Your own programs at fixed moments: a hook runs before the drain, before a guest is stopped or
-  started, and after the wake. Its exit status is its verdict, and a failure tells you.
+  started, and after the wake, also before every such request that claims, fronts and idle stops
+  send. Its exit status is its verdict, and a failure tells you.
 - On-demand guests that have fallen idle are asked to shut down, after a while you set for each.
 - A simulator, to try all of it without a Proxmox host: `hostnap simulate`.
 - Packages for Debian 12 and 13, Ubuntu 24.04 and Raspberry Pi OS.

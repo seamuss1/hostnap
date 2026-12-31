@@ -11,7 +11,7 @@ from typing import Any
 
 from hostnap import holds
 from hostnap.engine import report
-from hostnap.model import Blocker, Kind, Mode, Phase, Refused
+from hostnap.model import Blocker, HookMoment, Kind, Mode, Phase, Refused
 from hostnap.ports import Finished
 from hostnap.sim.crash import Cut, Outage, When
 from hostnap.sim.truth import Actor
@@ -1978,6 +1978,27 @@ class Hooks(EngineTest):
         self.assertEqual(lab.causes().count('fault-tolerated'), 1)
         self.assertNotIn('fault-cleared', lab.causes())
         self.assertEqual(lab.causes().count('hook-failed'), 1)
+
+    def test_a_part_hook_keeps_the_engine_hook_for_the_next_tick(self) -> None:
+        """One hook program runs in one tick, in the whole of hostnap. A part asked the runner in
+        the tick that would begin the drain: the engine's before-drain program does not run in
+        that tick. It runs in the next one, and then the drain begins."""
+        lab = self.lab(config(more=self.hook('before-drain', 'drain-gate')
+                              + self.hook('before-stop', 'part-gate', guest=4001)))
+        first: dict[str, int] = {}
+
+        def program(argv, stdin, env):
+            first.setdefault(env['HOSTNAP_MOMENT'], lab.engine._tick_no)
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.run(MINUTE)                       # the process runs; the drain is not due yet
+        done = lab.before_commit(
+            Phase.AWAKE, lambda: lab.engine._hooks.step(HookMoment.BEFORE_STOP, 4001, 'o-a-part'))
+        lab.until(Phase.DRAINING)
+        self.assertTrue(done, 'the drain never began')
+        self.assertEqual(first['before-drain'], first['before-stop'] + 1,
+                         'the before-drain program did not run in the tick after the part hook')
 
 
 class OutsideTheRules(EngineTest):

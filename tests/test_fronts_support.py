@@ -18,6 +18,7 @@ from hostnap import config, holds
 from hostnap.config import FrontConfig, HostPort, HttpFront, TcpFront
 from hostnap.fronts import Fronts, HeaderRules, Limits
 from hostnap.fronts.listener import Listener, RelayListener
+from hostnap.hooks import HookRunner
 from hostnap.model import Blocker, GuestState, HostView, Mode, Phase, Power
 from hostnap.parts import Look
 from hostnap.store import Event, Store
@@ -201,9 +202,10 @@ class FrontCase(unittest.TestCase):
 
     # -- fronts --
 
-    def front(self, *fronts: FrontConfig, rules: HeaderRules | None = None) -> Fronts:
+    def front(self, *fronts: FrontConfig, rules: HeaderRules | None = None,
+              hooks: HookRunner | None = None) -> Fronts:
         made = Fronts(fronts, self.host, self.store, self.clock, self.starter, self._nudge,
-                      rules={fronts[0].name: rules} if rules else None, limits=self.limits)
+                      rules={fronts[0].name: rules} if rules else None, limits=self.limits, hooks=hooks)
         made.start()
         self.addCleanup(made.stop)
         self.fronts = made

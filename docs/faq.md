@@ -170,6 +170,16 @@ that hook next passes. What the failure does depends on the moment:
 - `after-wake`: the hook runs when the guests are back, also after a sleep that was given up. A
   failure changes nothing else.
 
+`before-stop` and `before-start` run before every stop and start that hostnap itself asks for: for
+a sleep and a wake, for a claim, for a client of a wake front, and for an on-demand guest that has
+fallen idle. One program runs at a time. Outside a sleep and a wake, a failure does this:
+
+- For a claim: the claim fails with the sentence of the hook. Its guest is not started, and a guest
+  that holds its card is not stopped.
+- For a wake front: the start is tried again, three times in all. Then hostnap gives up and tells
+  you.
+- For an idle guest: the guest keeps running, and hostnap asks again later.
+
 Every hook needs a name of its own. After a hook has run, hostnap looks at the host again before it
 acts, so use that began while the hook ran still counts.
 

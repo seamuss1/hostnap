@@ -264,6 +264,18 @@ timeout = "12s"
         self.assertEqual([part.name for part in self.assemble(config()).engine._parts],
                          ['probes', 'claims', 'backup', 'fronts', 'idle-stops'])
 
+    def test_the_parts_share_the_hook_runner_of_the_engine(self) -> None:
+        """One hook program runs in one tick, in the whole of hostnap: the engine and the parts that
+        start or stop guests get the one HookRunner, so that no two programs run in one tick."""
+        with mock.patch.object(wiring, 'Claims', side_effect=wiring.Claims) as claims, \
+                mock.patch.object(wiring, 'IdleStops', side_effect=wiring.IdleStops) as idle, \
+                mock.patch.object(wiring, 'Fronts', side_effect=wiring.Fronts) as fronts, \
+                mock.patch.object(wiring, 'Engine', side_effect=wiring.Engine) as engine:
+            self.assemble(config())
+        given = [calls.call_args.kwargs['hooks'] for calls in (claims, idle, fronts, engine)]
+        self.assertTrue(all(one is given[0] for one in given))
+        self.assertIsNotNone(given[0])
+
     def test_a_front_that_needs_the_host_wakes_the_engine_at_once(self) -> None:
         """Else the wake would wait for the next regular tick, which may be a minute away."""
         with mock.patch.object(wiring, 'Fronts', side_effect=wiring.Fronts) as fronts:

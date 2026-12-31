@@ -14,9 +14,11 @@ from typing import Any
 
 from hostnap import claims, holds
 from hostnap.claims import ClaimRequest, Claims, ClaimStatus
-from hostnap.config import parse
-from hostnap.model import Claim, Kind, Mode, Phase, Refused, Role
+from hostnap.config import HookConfig, HostConfig, parse
+from hostnap.hooks import HookRunner
+from hostnap.model import Claim, HookMoment, Kind, Mode, Phase, Refused, Role
 from hostnap.parts import Look
+from hostnap.ports import Finished
 from hostnap.pve import Endpoint, PveClient
 from hostnap.sim import invariants
 from hostnap.sim.controller import SimPorts, simulate
@@ -85,6 +87,12 @@ max_runtime = "1h"
 ''')
 CARDS = {'card0': '0000:03:00.0', 'card1': 'mapping=render-card'}
 
+# The same host with the owner's programs before the start and the stop of a guest.
+HOOKED = replace(CONFIG.host, hooks=(
+    HookConfig(moment=HookMoment.BEFORE_START, name='start-gate', command=('/usr/local/bin/hook',)),
+    HookConfig(moment=HookMoment.BEFORE_STOP, name='stop-gate', command=('/usr/local/bin/hook',)),
+))
+
 
 def lab(*, awake: bool = True) -> World:
     world = small_lab(awake=awake)
@@ -105,12 +113,14 @@ class Process:
     """As much of the daemon as claims need: it wakes the host for a demand, knows when it is on, and
     then lets the claims do their step."""
 
-    def __init__(self, ports: SimPorts, path: Path, world: World, token: Any, mode: Mode) -> None:
+    def __init__(self, ports: SimPorts, path: Path, world: World, token: Any, mode: Mode,
+                 host: HostConfig = CONFIG.host, *, with_hooks: bool = False) -> None:
         self.world, self.clock, self.mode = world, ports.clock, mode
         self.store = Store(path, ports.clock)
         self.pve = PveClient('titan', [Endpoint('atlas', ports.pve)],
                              f'{token.user}!{token.tokenid}={token.secret}', ports.clock)
-        self.part = Claims(self.store, self.pve, CONFIG.host, CONFIG.backup)
+        self.hooks = HookRunner(host, ports.runner, self.store) if with_hooks else None
+        self.part = Claims(self.store, self.pve, host, CONFIG.backup, hooks=self.hooks)
         self.soon = False
 
     def look(self) -> Look:
@@ -119,6 +129,8 @@ class Process:
         return Look(self.pve.view(), phase, self.clock.now(), self.clock.monotonic(), self.mode)
 
     def tick(self) -> float:
+        if self.hooks is not None:
+            self.hooks.begin_tick()        # as the engine does at the start of every tick
         look = self.look()
         self.part.blockers(look)        # the engine asks for them in every tick, whatever the phase
         ready = look.view.api and bool(look.view.quorate)
@@ -1226,6 +1238,72 @@ class Granted(ClaimsCase):
         self.restart()
         self.run_for(2400, lambda: not self.leftovers())
         self.assertEqual((self.state(claim), self.running()), ('expired', ALWAYS))
+
+
+class TheOwnersPrograms(ClaimsCase):
+    """The claim's guest and the holders it asks to stop, with the owner's programs before the
+    start and the stop."""
+
+    verdict = 0       # the exit code of the program: 0 is "done", anything else the failure
+
+    def start(self) -> None:
+        self.simulation = simulate(self.world)
+
+        def program(argv, stdin, env):
+            self.world.note(Actor.CONTROLLER, 'hook.ran', env.get('HOSTNAP_GUEST', ''))
+            return Finished(self.verdict, '', '')
+
+        self.simulation.runner.programs['hook'] = program
+        self.process = Process(self.simulation.ports(), self.path, self.world,
+                               self.simulation.pve.tokens[0], self.mode, HOOKED, with_hooks=True)
+
+    def hook_rows(self) -> list[str]:
+        with self.process.store.read() as tx:
+            return sorted(row['key'] for row in tx.query("SELECT key FROM meta WHERE key LIKE 'hook:%'"))
+
+    def test_the_before_start_hook_runs_before_the_guest_is_started(self) -> None:
+        """The program runs first; the start request goes in the next tick, which looks at the host
+        again before it acts."""
+        self.run_until(self.acquire('card1', guest=TRAINING), 'granted')
+        self.assertEqual(self.asked('start'), [TRAINING])
+        self.assertEqual(len(self.world.entries('hook.ran')), 1, 'the program ran more than once')
+        self.assertLess(self.world.entries('hook.ran')[0].at,
+                        self.world.entries('guest.start', 'guest:4202')[0].at)
+
+    def test_a_failing_before_start_hook_refuses_the_start_as_a_request_would_be(self) -> None:
+        """The claim ends as it ends when Proxmox refuses the start: with the reason of the
+        refusal, and no request was ever sent."""
+        self.verdict = 1
+        failed = self.run_until(self.acquire('card1', guest=TRAINING), 'failed')
+        self.assertIn('Your hook "start-gate"', failed.note)
+        self.assertEqual(self.asked('start'), [])
+        self.assertFalse(self.world.guests[TRAINING].running)
+        self.assertEqual(len(self.world.entries('hook.ran')), 1, 'the program ran more than once')
+
+    def test_the_before_stop_hook_runs_before_the_holder_is_asked_to_give_up_the_card(self) -> None:
+        """The program runs once; the request goes in a later tick, and the claim is granted."""
+        self.run_until(self.acquire(), 'granted')
+        self.assertEqual(self.asked('shutdown'), [INFERENCE])
+        self.assertEqual(len(self.world.entries('hook.ran')), 1, 'the program ran more than once')
+        order = [one.what for one in self.world.ledger]
+        self.assertLess(order.index('hook.ran'), order.index('guest.shutdown'))
+
+    def test_a_failing_before_stop_hook_leaves_the_holder_alone(self) -> None:
+        """The holder of the card is not asked to stop, as it would not be when Proxmox refuses the
+        request."""
+        self.verdict = 1
+        failed = self.run_until(self.acquire(), 'failed')
+        self.assertIn('Your hook "stop-gate"', failed.note)
+        self.assertEqual(self.asked('shutdown'), [])
+        self.assertTrue(self.world.guests[INFERENCE].running)
+        self.assertEqual(len(self.world.entries('hook.ran')), 1, 'the program ran more than once')
+
+    def test_the_records_of_a_claim_go_with_it_when_it_ends(self) -> None:
+        claim = self.run_until(self.acquire('card1', guest=TRAINING), 'granted')
+        self.assertTrue(self.hook_rows(), 'the record of the start is not there while the claim lives')
+        self.release(claim)
+        self.run_for(1800, lambda: not self.leftovers())
+        self.assertEqual(self.hook_rows(), [])
 
 
 class Devices(unittest.TestCase):

@@ -448,6 +448,7 @@ class Engine:
 
     def _one_tick(self) -> float:
         self._tick_no += 1
+        self._hooks.begin_tick()    # one hook program runs in one tick, in the whole of hostnap
         with self._store.read() as tx:
             op, mode, seq = tx.operation(), tx.mode(), tx.last_seq()
             # Whoever wants the host back need not wait for the checks, which can take a minute.

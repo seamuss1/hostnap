@@ -13,7 +13,8 @@ from typing import Any, Protocol
 from .. import holds
 from ..config import FrontConfig, HostConfig, HttpFront, TcpFront, WolFront, WolPower
 from ..holds import WakeLimits
-from ..model import Blocker, GuestState, HostnapError, Kind, Unavailable
+from ..hooks import HookFailed, HookPassed, HookRunner
+from ..model import Blocker, GuestState, HookMoment, HostnapError, Kind, Unavailable
 from ..parts import Look
 from ..ports import Clock
 from ..store import Store, Tx, decode
@@ -44,9 +45,12 @@ class Fronts:
 
     def __init__(self, fronts: Sequence[FrontConfig], host: HostConfig, store: Store, clock: Clock,
                  starter: GuestStarter, nudge: Callable[[], None], *,
-                 rules: Mapping[str, HeaderRules] | None = None, limits: Limits = _LIMITS) -> None:
+                 rules: Mapping[str, HeaderRules] | None = None, limits: Limits = _LIMITS,
+                 hooks: HookRunner | None = None) -> None:
         """``nudge`` asks the engine for a tick now. ``rules`` maps the name of an HTTP front to
-        what its service is told about clients; the default suits clients that connect directly."""
+        what its service is told about clients; the default suits clients that connect directly.
+        ``hooks``: the owner's own programs at the fixed moments; without them the guest is
+        started without asking."""
         self._host = host
         self._store = store
         self._clock = clock
@@ -54,7 +58,7 @@ class Fronts:
         self._limits = limits
         self._look: Look | None = None
         self._previous_mono = clock.monotonic()
-        self._starts = _GuestStarts(host, store, starter)
+        self._starts = _GuestStarts(host, store, starter, hooks)
         self._guests = tuple(dict.fromkeys(front.guest for front in fronts if front.guest is not None))
         self.listeners = tuple(self._build(front, (rules or {}).get(front.name, HeaderRules()))
                                for front in fronts)
@@ -155,10 +159,12 @@ class _GuestStarts:
     """Fulfils the wishes for guests. A wish lives as long as the demand it came with, so it
     survives a crash and never outlives the interest in it."""
 
-    def __init__(self, host: HostConfig, store: Store, starter: GuestStarter) -> None:
+    def __init__(self, host: HostConfig, store: Store, starter: GuestStarter,
+                 hooks: HookRunner | None = None) -> None:
         self._host = host
         self._store = store
         self._starter = starter
+        self._hooks = hooks
         self._sent_at: dict[int, float] = {}      # monotonic, only to leave a start some time
 
     def advance(self, vmid: int, look: Look) -> tuple[bool, bool]:
@@ -186,9 +192,40 @@ class _GuestStarts:
             if wish.get('starts', 0) >= MAX_STARTS:
                 self._give_up(tx, vmid, wish, f'{self._name(vmid)} did not start in {MAX_STARTS} attempts.')
                 return False, False
-            tx.put(guest_key(vmid), {**wish, 'starts': wish.get('starts', 0) + 1})
+            starts = wish.get('starts', 0)
+        if (hooked := self._before_start(vmid, starts, look.mono)) is not None:
+            return hooked
+        with self._store.tx() as tx:
+            wish = tx.get(guest_key(vmid), {})
+            if not self._is_open(tx, vmid, wish, guest):
+                return False, False        # the wish ended while the hook ran; there is no start
+            tx.put(guest_key(vmid), {**wish, 'starts': starts + 1})
         self._send(guest, look.mono)
         return True, True
+
+    def _before_start(self, vmid: int, starts: int, mono: float) -> tuple[bool, bool] | None:
+        """The owner's program before the start request, or ``None`` when the start may go. A hook
+        that fails makes the try count as one start, and the next one comes after START_AGAIN_S, as
+        a start that did not work. After MAX_STARTS the wish is given up, with the sentence of the
+        hook. A hook that ran asks for the next tick, which looks at the host again before it acts."""
+        if self._hooks is None:
+            return None
+        verdict = self._hooks.step(HookMoment.BEFORE_START, vmid, f'front:{vmid}', starts)
+        if isinstance(verdict, HookFailed):
+            with self._store.tx() as tx:
+                wish = tx.get(guest_key(vmid), {})
+                if not wish:
+                    return False, False
+                starts += 1
+                if starts >= MAX_STARTS:
+                    self._give_up(tx, vmid, wish, verdict.reason)
+                else:
+                    self._sent_at[vmid] = mono
+                    tx.put(guest_key(vmid), {**wish, 'starts': starts})
+            return False, True
+        if isinstance(verdict, HookPassed) and not verdict.ran:
+            return None
+        return False, True
 
     def _is_open(self, tx: Tx, vmid: int, wish: Mapping[str, Any], guest: GuestState | None) -> bool:
         if not wish:
@@ -196,18 +233,25 @@ class _GuestStarts:
         if guest is not None and guest.running:
             tx.delete(guest_key(vmid))
             self._sent_at.pop(vmid, None)
+            self._forget_hooks(tx, vmid)
             if wish.get('starts'):
                 tx.event('guest-started', f'{self._name(vmid)} was started for a client of a front.',
                          {'guest': vmid})
             return False
         if wish['demand'] not in _live(tx):
             tx.delete(guest_key(vmid))
+            self._forget_hooks(tx, vmid)
             if wish.get('told'):
                 # Not started, but not missed either. An on-demand guest may now stay off for weeks.
                 tx.event('fault-cleared', f'Nobody asks for {self._name(vmid)} any more.',
                          {'key': f'guest:{vmid}', 'guest': vmid})
             return False
         return 'failed' not in wish
+
+    def _forget_hooks(self, tx: Tx, vmid: int) -> None:
+        """The wish is over: its hook records go with it, so the ``meta`` table does not grow."""
+        if self._hooks is not None:
+            self._hooks.forget(tx, None, f'front:{vmid}')
 
     def _send(self, guest: GuestState, mono: float) -> None:
         self._sent_at[guest.vmid] = mono

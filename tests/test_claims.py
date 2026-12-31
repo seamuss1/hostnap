@@ -645,6 +645,17 @@ class Preparing(ClaimsCase):
         self.assertEqual((self.asked('shutdown'), self.asked('start')), ([], []))
         self.assertEqual(self.process.part.blockers(self.process.look())[0].reason, 'alice has card1: render')
 
+    def test_a_failed_claim_withdraws_the_wake_demand_it_requested(self) -> None:
+        self.set_phase(Phase.ASLEEP)
+        self.world.guests[INFERENCE].paused = True
+        claim = self.acquire()
+        with self.process.store.read() as tx:
+            demand = claims._load_work(tx, claim.claim.id).demand
+            self.assertEqual(holds.find_demand(tx, demand).state, 'waiting')
+        self.run_until(claim, 'failed')
+        with self.process.store.read() as tx:
+            self.assertEqual(holds.find_demand(tx, demand).state, 'withdrawn')
+
     def test_a_guest_with_the_card_is_found_however_it_is_written(self) -> None:
         for card, device in (('card0', '0000:03:00,pcie=1'), ('card0', '03:00.1'),
                              ('card0', 'host=0000:04:00.0;0000:03:00.0,x-vga=1'),

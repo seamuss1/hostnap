@@ -56,6 +56,9 @@ WAKES = 2                   # per window: at its opening, and once more if the h
 OK = 'ok'                   # the one outcome that is a success
 VERIFIED = 'verified'       # proof: a new file in the storage, or the owner's "verify" succeeded
 EXIT_ONLY = 'exit-code-only'
+# The only outcomes a retry may follow. A stop, a timeout, a failed proof, a reboot or a cut-off
+# is not one of them.
+_TRANSIENT = ('busy', 'exit_code')
 
 _PROXMOX = 'Proxmox'        # what answers for vzdump, beside the names of the SSH targets
 _UNREADABLE = 'its machine'     # for an attempt whose record is damaged
@@ -91,6 +94,10 @@ class Seen(StrEnum):
 
 # How long a look must keep giving the same before it is believed.
 _PATIENCE = {Seen.ABSENT: LOOK_AGAIN_S, Seen.UNPROVEN: PROOF_S, Seen.SILENT: WATCH_S}
+RELEASE_S = 600.0           # a job that never started is released when its target has been silent
+                            # this long, so that it does not hold the window to its lease
+HEARD_S = 300.0             # a silence lasts while it is heard at least this often; one that nobody
+                            # listened to is not known to have been one
 _STARTED = (State.STARTING, State.RUNNING, State.STOPPING)
 _NOT_OK = (State.FAILED, State.SKIPPED, State.LOST)
 
@@ -112,6 +119,8 @@ class Plan:
     stop_timeout_s: float = 0.0
     start_deadline_s: float = 0.0
     lease_s: float = 0.0
+    retries: int = 0
+    retry_backoff_s: float = 0.0
     slot: str = ''
     needs: tuple[str, ...] = ()
 
@@ -387,6 +396,7 @@ class _Obstacle:
     text: str
     goes_on: bool = False       # other work that is under way: the wait for it is no standstill
     guest_down: bool = False    # the target is a guest that is stopped, and nothing else is in the way
+    silent: bool = False        # the target gives no answer, and nothing else is in the way
 
 
 @dataclass
@@ -396,6 +406,7 @@ class _Memory:
     listening_since: float | None = None                    # since when the present phase can be judged
     awake: bool = False
     trouble: dict[str, _Trouble] = field(default_factory=dict)      # by place, or by attempt
+    trouble_since: dict[str, float] = field(default_factory=dict)   # since a place gives no answer
     down_since: dict[str, float] = field(default_factory=dict)      # attempts that wait for a stopped guest
     stop_asked: dict[str, float] = field(default_factory=dict)      # by attempt
     ready: list[str] = field(default_factory=list)                  # attempts that could start now
@@ -532,12 +543,15 @@ class BackupWindow:
         if trouble:
             return Sight(Seen.SILENT, one.run, 'never_answered', trouble)
         try:
-            return self._worker(one).look(one)
+            sight = self._worker(one).look(one)
         except HostnapError as problem:
             self._note_trouble(one, problem, look)
             text = str(problem)
         except Exception as problem:    # a mistake in hostnap must not hide the other runs
             text = f'The look at it failed ({type(problem).__name__}).'
+        else:
+            self._answered(one)
+            return sight
         return Sight(Seen.SILENT, one.run, 'never_answered', text)
 
     def _stopped_guest(self, one: Attempt, look: Look) -> GuestState | None:
@@ -556,7 +570,18 @@ class BackupWindow:
     def _note_trouble(self, one: Attempt, problem: HostnapError, look: Look) -> None:
         """If nobody answered, that holds for everything at the same place, and for a while."""
         about = one.place if isinstance(problem, Unavailable) else one.id
+        last = self._memory.trouble.get(about)
+        if last is None or look.mono - last.at > HEARD_S:
+            # Nobody asked in between, last night for example, or while every job there waited for
+            # another. The place may have answered all that time.
+            self._memory.trouble_since[about] = look.mono
         self._memory.trouble[about] = _Trouble(str(problem), look.mono)
+        self._memory.trouble_since.setdefault(about, look.mono)
+
+    def _answered(self, one: Attempt) -> None:
+        """The place gave a usable answer, so its silence is over and a new one would start fresh."""
+        self._memory.trouble_since.pop(one.place, None)
+        self._memory.trouble_since.pop(one.id, None)
 
     def _trouble(self, one: Attempt, look: Look, within_s: float = RETRY_S) -> str:
         """What was wrong a moment ago, or '' if it is time to try."""
@@ -678,6 +703,11 @@ class BackupWindow:
                 _moved(tx, waiting[0])
         elif look.phase in (Phase.ASLEEP, Phase.UNKNOWN) and waiting:
             self._wake_again(tx, window, waiting[0])
+        # Retries first: a job that needs one that runs again waits for it, and is not skipped for
+        # the first failure.
+        if self._retry(tx, window):
+            window, = _windows(tx, 'id = ?', '', window.id)
+            waiting = [one for one in window.attempts if one.state is State.WAITING]
         live = _live(tx)
         for one in waiting:
             self._consider(tx, window, one, live, look)
@@ -707,12 +737,47 @@ class BackupWindow:
         self._demand(tx, window.name, left_s, person=False)
         tx.execute("UPDATE windows SET state = 'opening' WHERE id = ?", window.id)
 
+    def _retry(self, tx: Tx, window: Window) -> bool:
+        """A job that ended badly for a reason that may pass may run again, if its owner allows it,
+        the window has time left, and no later attempt of the same job is under way. The first
+        failure stays on record; the retry is a new attempt with a name of its own, and it waits
+        its turn in ``_consider``. True if an attempt was added."""
+        config = next((one for one in self._config.windows if one.name == window.name), None)
+        if config is None:
+            return False
+        added = False
+        for one in window.attempts:
+            if one.state is not State.FAILED or one.outcome not in _TRANSIENT:
+                continue
+            same = [other for other in window.attempts
+                    if (other.job, other.plan.guest, other.plan.target)
+                    == (one.job, one.plan.guest, one.plan.target)]
+            if same[-1].id != one.id or len(same) > one.plan.retries:
+                continue        # a later attempt, or no retry left
+            wait_s = one.plan.retry_backoff_s * 2 ** (len(same) - 1)
+            if (one.ended_at or tx.now) + wait_s >= window.opened + one.plan.start_deadline_s:
+                continue        # the retry would start after the deadline, so it does not happen
+            job = next((job for job in config.jobs if job.name == one.job), None)
+            if job is None:
+                continue        # the owner has taken the job out of the window
+            plan = _retry_plan(one, job)
+            tx.execute('INSERT INTO attempts (id, window_id, job, handle) VALUES (?, ?, ?, ?)',
+                       _attempt_id(one.job, plan), window.id, one.job, _encode_handle(plan, {}))
+            added = True
+        return added
+
     def _consider(self, tx: Tx, window: Window, one: Attempt, live: Sequence[Attempt], look: Look) -> None:
         """Can this waiting job start now, later or never?"""
-        failed = next((other for other in window.attempts
+        failed = next((other for other in last_attempts(window.attempts)
                        if other.job in one.plan.needs and other.state in _NOT_OK), None)
         if failed is not None:
             _refuse(tx, one, State.SKIPPED, 'need_failed', f'It needs "{failed.job}", which did not succeed.')
+            return
+        wait_s = _retry_wait(one, window.attempts)
+        if wait_s and tx.now < wait_s:
+            text = 'It tries again after a try that ended badly.'
+            if text != one.note:
+                _save(tx, one, note=text)
             return
         obstacle = self._obstacle(window, one, live, look)
         if obstacle is not None and obstacle.text != one.note:
@@ -723,15 +788,24 @@ class BackupWindow:
             _refuse(tx, one, State.FAILED, 'not_started', f'It could not start in time. {one.note}'.rstrip())
         elif self._guest_down_s(one, obstacle, look) >= TARGET_DOWN_S:
             _refuse(tx, one, State.FAILED, 'target_stopped', one.note)
+        elif obstacle is not None and obstacle.silent and self._released(one, look):
+            _refuse(tx, one, State.FAILED, 'not_started', obstacle.text)
         elif obstacle is None:
             self._memory.ready.append(one.id)
+
+    def _released(self, one: Attempt, look: Look) -> bool:
+        """A job whose turn it is, and whose target has given no answer for a good while, is
+        released: it fails, and the window goes on to a normal end instead of holding the host to
+        its lease. One that still waits for something else is not: its target may answer again by
+        the time its turn comes."""
+        return look.mono - self._memory.trouble_since.get(one.place, look.mono) >= RELEASE_S
 
     def _obstacle(self, window: Window, one: Attempt, live: Sequence[Attempt],
                   look: Look) -> _Obstacle | None:
         plan = one.plan
         if look.phase is not Phase.AWAKE:
             return _Obstacle('The host was not ready.')
-        for other in window.attempts:
+        for other in last_attempts(window.attempts):
             if other.job in plan.needs and other.state is not State.OK:
                 return _Obstacle(f'It waits for "{other.job}".')
         for other in live:
@@ -754,7 +828,7 @@ class BackupWindow:
         if guest is not None:
             return _Obstacle(f'Guest {guest.vmid} is not running.', guest_down=True)
         trouble = self._trouble(one, look)
-        return _Obstacle(trouble) if trouble else None
+        return _Obstacle(trouble, silent=True) if trouble else None
 
     def _may_yet_start(self, vmid: int, look: Look) -> bool:
         """After a boot Proxmox starts guests itself, and it cannot start one that is being backed up: that
@@ -780,9 +854,11 @@ class BackupWindow:
 
     def _stop_one(self, live: Iterable[Attempt], look: Look) -> bool:
         """The intent is the state ``stopping``. Asking again does no harm, and a lost request must
-        not leave a job running over its limit."""
+        not leave a job running over its limit. A run whose window gave it up and that is seen
+        running is asked to stop too, until it has ended."""
         asked = self._memory.stop_asked
-        one = next((one for one in live if one.state is State.STOPPING
+        one = next((one for one in live if (one.state is State.STOPPING
+                                            or (one.state is State.LOST and one.seen == Seen.RUNNING))
                     and look.mono - asked.get(one.id, -LOOK_AGAIN_S) >= LOOK_AGAIN_S), None)
         if one is None:
             return False
@@ -794,6 +870,8 @@ class BackupWindow:
         except HostnapError as problem:
             with self._store.tx() as tx:
                 _save(tx, one, note=str(problem))
+        else:
+            self._answered(one)
         return True
 
     def _verify_one(self, live: Iterable[Attempt], look: Look) -> bool:
@@ -810,6 +888,7 @@ class BackupWindow:
                 _finish(tx, one, Sight(Seen.ENDED, one.run, 'verify_failed', 'The job ended well, but its '
                                        f'verify command could not be started: {problem}'))
         else:
+            self._answered(one)
             with self._store.tx() as tx:
                 _save(tx, one, run={**one.run, **started}, intent_at=tx.now)
         return True
@@ -834,6 +913,7 @@ class BackupWindow:
             with self._store.tx() as tx:
                 _refuse(tx, one, State.FAILED, 'start_refused', str(problem))
             return True
+        self._answered(one)
         with self._store.tx() as tx:
             one = _save(tx, one, state=State.STARTING, intent_at=tx.now, run=found, note='')
         if not self._store.durable:     # the disk failed meanwhile, so only the memory has the intent
@@ -874,6 +954,7 @@ class BackupWindow:
             except HostnapError as problem:
                 self._note_trouble(one, problem, look)
                 return False
+            self._answered(one)
         with self._store.tx() as tx:
             _save(tx, one, seen=Seen.TIDIED)
         return True
@@ -938,6 +1019,7 @@ def _plans(window: WindowConfig, job: VzdumpJob | CommandJob | UnitJob, chosen: 
     """One plan for each run. A need that is not part of this window is the owner's own choice."""
     plan = Plan(kind=job.kind, max_runtime_s=job.max_runtime_s, stop_timeout_s=job.stop_timeout_s,
                 start_deadline_s=window.start_deadline_s, lease_s=window.lease_s, slot=job.slot,
+                retries=job.retries, retry_backoff_s=job.retry_backoff_s,
                 needs=tuple(name for name in job.needs if name in chosen))
     if isinstance(job, VzdumpJob):
         return [replace(plan, guest=vmid, storage=job.storage, mode=job.mode, compress=job.compress)
@@ -952,6 +1034,28 @@ def _attempt_id(job: str, plan: Plan) -> str:
     """Also names the systemd unit, so it is readable, unique, and free of dots."""
     guest = '' if plan.guest is None else f'-{plan.guest}'
     return f'{re.sub("[^A-Za-z0-9_-]", "-", job)}{guest}-{secrets.token_hex(5)}'
+
+
+def _retry_plan(one: Attempt, job: VzdumpJob | CommandJob | UnitJob) -> Plan:
+    """The plan of a retry: what the attempt knew when the window opened, and the program to run
+    again as the configuration says it now. The record of the ended attempt does not hold the
+    program any more."""
+    if isinstance(job, VzdumpJob):
+        return one.plan
+    command = () if isinstance(job, UnitJob) else job.command
+    return replace(one.plan, command=tuple(command), verify=tuple(job.verify or ()))
+
+
+def _retry_wait(one: Attempt, attempts: Sequence[Attempt]) -> float:
+    """The earliest time a retry may start, or 0.0 when nothing of the same job ended before this
+    attempt. The wait before the first retry is the backoff, and it doubles with every retry."""
+    earlier = [other for other in attempts
+               if (other.job, other.plan.guest, other.plan.target)
+               == (one.job, one.plan.guest, one.plan.target) and other.ended_at is not None]
+    if not earlier:
+        return 0.0
+    before = max(earlier, key=lambda other: other.ended_at or 0.0)
+    return (before.ended_at or 0.0) + before.plan.retry_backoff_s * 2 ** (len(earlier) - 1)
 
 
 def _source(window: str) -> str:
@@ -978,8 +1082,9 @@ def _give_up(tx: Tx, attempts: Iterable[Attempt]) -> None:
 
 
 def _close(tx: Tx, window: Window, attempts: Sequence[Attempt], *, abandoned: bool) -> None:
-    good = sum(one.state is State.OK for one in attempts)
-    if good == len(attempts):
+    last = last_attempts(attempts)
+    good = sum(one.state is State.OK for one in last)
+    if good == len(last):
         result, cause = 'ok', 'window-closed'
     elif abandoned:
         result, cause = 'abandoned', 'window-abandoned'
@@ -991,8 +1096,8 @@ def _close(tx: Tx, window: Window, attempts: Sequence[Attempt], *, abandoned: bo
     if result == 'ok':
         text = f'{name} has ended. {"The backup was" if good == 1 else f"All {good} backups were"} made.'
     else:
-        bad = [f'{one.what} ({one.state})' for one in attempts if one.state is not State.OK]
-        text = f'{name} has ended with {good} of {len(attempts)} backups made. Not made: {", ".join(bad)}.'
+        bad = [f'{one.what} ({one.state})' for one in last if one.state is not State.OK]
+        text = f'{name} has ended with {good} of {len(last)} backups made. Not made: {", ".join(bad)}.'
     tx.execute("UPDATE windows SET state = 'closed', result = ? WHERE id = ?", result, window.id)
     tx.event(cause, text, {'window': window.name, 'date': window.local_date, 'result': result})
     if tx.query_one("SELECT 1 FROM windows WHERE name = ? AND state != 'closed'", window.name) is None:
@@ -1118,6 +1223,15 @@ def _live(tx: Tx) -> list[Attempt]:
     return _attempts(tx, "WHERE a.ended_at IS NULL AND a.state != 'waiting'")
 
 
+def last_attempts(attempts: Sequence[Attempt]) -> list[Attempt]:
+    """The last attempt of each run of one window, in the order in which they were made. A retry
+    speaks for the job it tries again; the first failure stays on record beside it."""
+    last: dict[tuple[str, int | None, str], Attempt] = {}
+    for one in attempts:
+        last[(one.job, one.plan.guest, one.plan.target)] = one
+    return list(last.values())
+
+
 def _attempt(row: sqlite3.Row) -> Attempt:
     try:
         handle = decode(row['handle'])
@@ -1154,8 +1268,9 @@ def _window_blockers(tx: Tx) -> list[Blocker]:
     """The window's own hold. It ends by itself, also if nothing in this module worked any more."""
     found = []
     for window in _windows(tx, "state != 'closed' AND lease_until > ?", 'ORDER BY opened', tx.now):
-        left = sum(one.ended_at is None and one.state is not State.LOST for one in window.attempts)
-        text = (f'The backup window "{window.name}" is open: {left} of {len(window.attempts)} backups are '
+        runs = last_attempts(window.attempts)      # a retry is the same backup, not one more
+        left = sum(one.ended_at is None and one.state is not State.LOST for one in runs)
+        text = (f'The backup window "{window.name}" is open: {left} of {len(runs)} backups are '
                 'not finished yet.')
         found.append(Blocker(Kind.JOB, f'backup-window:{window.id}', text,
                              {'window': window.name, 'date': window.local_date}, window.lease_until))

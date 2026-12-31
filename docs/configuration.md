@@ -337,6 +337,8 @@ One thing to save in this window.
 | `name` | a name for status and history | **needed** |  |
 | `max_runtime` | after this it is asked to stop | **needed** | 1m to 2d |
 | `stop_timeout` | how long stopping may take | `5m` | 10s to 1h |
+| `retries` | how often a job runs again after a busy or a non-zero exit, and never after a stop, a timeout, a failed proof, a reboot or a cut-off | `0` | 0 to 3 |
+| `retry_backoff` | the wait before the first retry; every retry waits twice as long | `1m` | 1m to 1h |
 | `needs` | jobs of this window that must succeed first | not set |  |
 | `slot` | jobs with the same slot run one after another | `main` |  |
 | `enabled` | false leaves it out of the next window | `true` | `true`, `false` |

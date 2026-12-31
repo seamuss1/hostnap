@@ -22,6 +22,11 @@ The first version.
 - A trusted proxy that sends a login header twice, or without a value, is refused with a 400 before
   anything wakes.
 - Backup windows with proof that each backup has worked.
+- A backup job can run again after a busy or a non-zero exit, and never after a stop, a timeout, a
+  failed proof, a reboot or a cut-off (`retries` on `[[backup.window.job]]`).
+- A backup job whose target gives no answer for ten minutes when it is due fails as not started, so
+  that it does not hold the window to its lease.
+- A backup run that its window gave up is asked to stop again for as long as it is seen running.
 - Claims for graphics cards that end by themselves.
 - Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that
   sleeping now would lose something. A check can belong to one guest.

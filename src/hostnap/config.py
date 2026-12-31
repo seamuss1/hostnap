@@ -825,6 +825,12 @@ class JobConfig:
                                     unit='duration')
     stop_timeout_s: float = _setting(_duration(10, HOUR), 'how long stopping may take', unit='duration',
                                      default=5.0 * MINUTE)
+    retries: int = _setting(
+        _whole(0, 3), 'how often a job runs again after a busy or a non-zero exit, and never after a '
+        'stop, a timeout, a failed proof, a reboot or a cut-off', default=0)
+    retry_backoff_s: float = _setting(
+        _duration(MINUTE, HOUR), 'the wait before the first retry; every retry waits twice as long',
+        unit='duration', default=MINUTE)
     needs: tuple[str, ...] = _setting(_list_of(_name), 'jobs of this window that must succeed first',
                                       default=())
     slot: str = _setting(_name, 'jobs with the same slot run one after another', default='main')

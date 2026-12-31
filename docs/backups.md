@@ -217,6 +217,12 @@ program ended without an error, and hostnap adds "but only its exit code says so
 - Jobs run one after another. Give jobs different names in `slot` to let them run side by side.
 - `needs` names jobs that must have succeeded before. If one of them fails, this one is skipped.
 - A broken job never holds up the others.
+- A job can run again after a try that ended badly, if you allow it with `retries` (0 to 3). It runs
+  again only after a non-zero exit, or when something else had started its service at the same moment.
+  It does not run again after a stop, a timeout, a failed proof, a reboot or a cut-off. The first
+  retry waits for `retry_backoff`, each further one twice as long as the one before, and none starts
+  after the start deadline. The first failure stays on record, and the window counts the last try.
+  A job that needs this one waits for the retry.
 
 | Setting of the window | Meaning | Usual value |
 | --- | --- | --- |
@@ -239,6 +245,9 @@ backup at once, run `hostnap backup run nightly`.
 | The connection breaks while a job runs | The job goes on. hostnap asks for it again and finds its result. |
 | hostnap or the controller restarts | It looks up what runs. Nothing is started twice. |
 | A job takes longer than `max_runtime` | It is asked to stop. The next job gets its turn. |
+| A job ends badly for a reason that may pass | It runs again, if the job allows it with `retries`. The first failure stays on record. |
+| A target does not answer when its job is due | hostnap asks again every 30 seconds. After ten minutes without an answer the job fails as not started, and the window goes on. A job that still waits for another one is not failed for this. |
+| A job that the window gave up still runs | It is asked to stop once a minute for as long as hostnap sees it running. |
 | A target does not answer for an hour | You get the alert "lost sight of a backup", and the other jobs go on. The host then goes to sleep when it is idle, also while the job still runs, [see below](#if-a-target-falls-silent). |
 | Somebody else's backup runs | hostnap waits for it. |
 | The host is switched off in the middle | hostnap wakes it once more for this window. |

@@ -10,10 +10,16 @@ follow each of them, and tries more random nights; that takes some minutes.
 """
 import os
 import random
+import re
 import unittest
+from pathlib import Path
+from typing import ClassVar
 
+from hostnap import backup
+from hostnap.backup import State
 from hostnap.sim.crash import Cut, Outage, When, every_cut
 from hostnap.sim.systemd import Program
+from hostnap.sim.world import HostState
 from tests.test_backup import (
     DATABASE,
     DAY,
@@ -25,9 +31,12 @@ from tests.test_backup import (
     OPENS,
     PHOTOS,
     SAVE_PHOTOS,
+    VAULT,
     VERIFY,
     WINDOW,
     Night,
+    photos,
+    stops_asked,
 )
 
 ALL_CUTS = bool(os.environ.get('HOSTNAP_ALL_CUTS'))
@@ -44,6 +53,8 @@ OUTAGES = (
     ({'host_too': True}, 'off', OF_THE_HOST_TOO),
 )
 WINDOWS = {**ONE, 'verified': ONE['photos'] + VERIFY}
+# however the night was cut, the host is back off and nothing is watched within this long of it
+SLEPT_WITHIN = 5 * HOUR
 
 
 def quick(world):
@@ -81,7 +92,9 @@ class EveryCut(unittest.TestCase):
             for outage, after_mains, allowed in (OUTAGES if ALL_CUTS else [OUTAGES[number % len(OUTAGES)]]):
                 with self.subTest(cut=cut, effect=effects[cut.effect - 1], after_mains=after_mains, **outage):
                     night = self.night(WINDOWS[job], after_mains, [Outage(cut, **outage)])
-                    window = night.finish(within=5 * HOUR)
+                    window = night.finish(within=SLEPT_WITHIN)
+                    # the cut ends the night: the host goes to sleep again within the bound above
+                    self.assertIs(night.world.host.state, HostState.OFF, night.describe())
                     self.assertEqual(night.controller.deaths, 1)
                     if window is None:
                         # Cut before hostnap had saved that it knows the window. That is its second save;
@@ -124,6 +137,107 @@ class EveryCut(unittest.TestCase):
                     self.assertEqual(night.controller.deaths, 2)
                     self.assertLessEqual(set(night.outcomes().values()), OF_THE_CONTROLLER)
                     night.close()
+
+
+class FaultNights(unittest.TestCase):
+    """One named trouble, replayed at the moment it matters in a backup night. The simulator already
+    watches after every tick that nothing ran twice and that nothing was recorded as good without
+    being so; what is checked here is the reason the trouble leaves behind, that the night still
+    comes to an end on its own, and that the next night is ordinary."""
+
+    def next_night_is_ordinary(self, night):
+        night.world.faults.clear()
+        for machine in night.world.machines.values():
+            machine.reachable = True
+            machine.refuses_login = False
+        quick(night.world)
+        night.run_to(OPENS + DAY + MINUTE)
+        self.assertEqual(night.finish(2 * HOUR).result, 'ok', night.describe())
+
+    def test_the_target_rebooted_while_a_job_was_running(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=40 * MINUTE))
+        night.run_until_is('photos', State.RUNNING)
+        night.world.machines[NAS].reboot()
+        window = night.finish(within=SLEPT_WITHIN)
+        self.assertEqual(night.outcomes()['photos'], ('failed', 'target_rebooted'), night.describe())
+        self.assertEqual(window.result, 'failed')
+        self.next_night_is_ordinary(night)
+        night.close()
+
+    def test_the_target_went_silent_and_the_job_that_never_started_was_released(self):
+        # the vault is a target of its own, not a guest of the host, so a silent one does not go down
+        # with the host and the next night can still reach it
+        night = Night(self, WINDOW + VAULT,
+                      prepare=lambda world: setattr(world.machines['vault'], 'reachable', False))
+        window = night.finish(within=SLEPT_WITHIN)
+        self.assertEqual(night.outcomes()['vault'], ('failed', 'not_started'), night.describe())
+        self.assertEqual(window.result, 'failed')
+        self.next_night_is_ordinary(night)
+        night.close()
+
+    def test_the_target_ignored_the_request_to_stop(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.LOST)
+        unit = f'hostnap-{night.attempt("photos").id}.service'
+        before = stops_asked(night, unit)
+        night.run(5 * MINUTE)
+        self.assertGreaterEqual(stops_asked(night, unit) - before, 4)   # asked again while it runs on
+        night.finish(within=SLEPT_WITHIN)
+        self.next_night_is_ordinary(night)
+        night.close()
+
+    def test_the_controller_died_in_the_middle_of_the_window(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=20 * MINUTE))
+        night.run_until_is('photos', State.RUNNING)
+        night.down(30 * MINUTE)                     # the controller is gone for half an hour
+        window = night.finish(within=SLEPT_WITHIN)
+        self.assertEqual(night.outcomes()['photos'], ('ok', 'ok'), night.describe())
+        self.assertEqual(window.result, 'ok')
+        self.next_night_is_ordinary(night)
+        night.close()
+
+    def test_the_request_to_stop_a_run_was_lost(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.LOST)
+        # every ask to stop is lost on its way; hostnap asks again rather than take silence for an end
+        night.world.faults.add('ssh nas *systemctl stop*', 'drop', times=None)
+        unit = f'hostnap-{night.attempt("photos").id}.service'
+        before = stops_asked(night, unit)
+        night.run(6 * MINUTE)
+        self.assertGreaterEqual(stops_asked(night, unit) - before, 3)
+        self.assertIs(night.attempt('photos').state, State.LOST)
+        night.finish(within=SLEPT_WITHIN)
+        self.next_night_is_ordinary(night)
+        night.close()
+
+
+class OutcomeCoverage(unittest.TestCase):
+    """Every outcome a backup run can end with is produced by some test in the suite. The words are
+    the ones ``backup`` can record, read from its source; a new one fails this test until a test
+    produces it, or it is explained in ``NOT_REPLAYED``."""
+
+    # Outcomes no test produces, and the reason. Empty: every outcome is replayed somewhere.
+    NOT_REPLAYED: ClassVar[dict[str, str]] = {}
+
+    def test_every_outcome_is_replayed_or_explained(self):
+        here = Path(__file__).parent
+        sources = '\n'.join((here / name).read_text() for name in ('test_backup.py', 'test_backup_crash.py'))
+        for word in _outcome_words():
+            if word in self.NOT_REPLAYED:
+                continue
+            self.assertIn(f"'{word}'", sources,
+                          f'the outcome {word!r} is never replayed; produce it, or explain it above')
+
+
+def _outcome_words():
+    """The outcome words ``backup`` can record, read from its source: the ones it refuses an attempt
+    with, the ones a finished run is judged by, and the ones a look reports."""
+    source = Path(backup.__file__).read_text()
+    found = set(re.findall(r"Sight\(Seen\.\w+, [^,]+, '([a-z_]+)'", source))
+    found.update(re.findall(r"_refuse\(tx, one, State\.\w+, '([a-z_]+)'", source))
+    found.update(re.findall(r"return '([a-z_]+)',", source))
+    found.add(backup.OK)
+    return found
 
 
 class RandomNights(unittest.TestCase):

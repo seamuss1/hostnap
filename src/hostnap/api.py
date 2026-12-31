@@ -45,7 +45,7 @@ from typing import Any, Literal, Protocol
 from urllib.parse import parse_qsl, unquote
 
 from . import __version__, claims, holds
-from .backup import Attempt, State, Window
+from .backup import Attempt, State, Window, last_attempts
 from .claims import ClaimRequest
 from .client import (
     API_VERSION,
@@ -498,7 +498,7 @@ def _last_good(app: AppLike) -> tuple[LastGood, ...]:
     for window in app.config.backup.windows:
         history = app.backup.history(GOOD_WITHIN, window.name)
         for job in (one.name for one in window.jobs if one.enabled):
-            of_job = ([run for run in past.attempts if run.job == job] for past in history)
+            of_job = ([run for run in last_attempts(past.attempts) if run.job == job] for past in history)
             good = next((runs for runs in of_job if runs and all(run.state is State.OK for run in runs)), [])
             found.append(LastGood(window.name, job, max((run.ended_at or 0.0 for run in good), default=None)))
     return tuple(found)

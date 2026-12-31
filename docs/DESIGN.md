@@ -334,9 +334,11 @@ day, whatever becomes of its time.
 | `command` | SSH: transient systemd unit named after the attempt, kept after exit | does the unit exist | its kept exit status; optional `verify` |
 | `unit` | the same, wrapping a named unit | same | same |
 
-Jobs run one after another by default (`slot`). A broken job never stops the others. A guest that is
-not running is not dumped while Proxmox may still start it after a boot (`autostart_grace_s`, or its
-`startall` task): it cannot start a guest that is being saved, and the guest would stay down.
+Jobs run one after another by default (`slot`). A broken job never stops the others. A job that ended
+badly for a reason that may pass can run again (`retries`): a new attempt with a name of its own, the
+first failure kept on record, each wait twice the last, and none past the start deadline. A guest that
+is not running is not dumped while Proxmox may still start it after a boot (`autostart_grace_s`, or
+its `startall` task): it cannot start a guest that is being saved, and the guest would stay down.
 
 ## 9. Wake fronts
 

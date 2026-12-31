@@ -332,6 +332,13 @@ def photos(**program):
     return prepare
 
 
+def stops_asked(night, unit):
+    """How many times hostnap asked this unit to stop over SSH."""
+    return len([entry for entry in night.simulation.runner.started
+                if entry.argv[0] == 'ssh' and 'systemctl stop --no-block' in entry.argv[-1]
+                and unit in entry.argv[-1]])
+
+
 class OrdinaryNights(unittest.TestCase):
     def test_all_three_kinds_run_one_after_another_and_the_host_sleeps_again(self):
         night = Night(self)
@@ -900,10 +907,12 @@ class NeverCutOff(unittest.TestCase):
         self.assertEqual(night.window().result, 'failed')
 
     def test_the_hard_stop_ends_the_window_and_not_the_run(self):
-        """The check of the backup is what can still run then: the jobs themselves have to fit."""
+        """The check of the backup is what can still run then: the jobs themselves have to fit. The
+        window has asked it to stop by now, and a run that refuses stays on."""
         def prepare(world):
             world.machines[NAS].programs.update({SAVE_PHOTOS: Program(74 * MINUTE),
-                                                 '/usr/local/bin/verify-photos': Program(25 * MINUTE)})
+                                                 '/usr/local/bin/verify-photos': Program(25 * MINUTE,
+                                                                                         ignores_term=True)})
         window = (WINDOW + 'start_deadline = "10m"\nhard_stop = "90m"\n' + PHOTOS.replace('30m', '75m')
                   + VERIFY)
         night = Night(self, window, prepare=prepare)
@@ -940,7 +949,8 @@ class NeverCutOff(unittest.TestCase):
         self.assertEqual(len(keys), 2)
 
     def test_a_target_that_answers_again_during_the_drain_stops_the_drain(self):
-        night = Night(self, WINDOW + PHOTOS.replace('30m', '5h'), prepare=photos(duration_s=4 * HOUR))
+        night = Night(self, WINDOW + PHOTOS.replace('30m', '5h'),
+                      prepare=photos(duration_s=4 * HOUR, ignores_term=True))
         night.run_until_is('photos', State.RUNNING)
         nas = night.world.machines[NAS]
         nas.reachable = False
@@ -986,6 +996,202 @@ class NeverCutOff(unittest.TestCase):
         night.simulation.clock.jump(30 * DAY)
         night.simulation.clock.in_sync = True
         self.assertEqual(night.finish().result, 'ok', night.describe())
+
+
+class NeverDispatchedRelease(unittest.TestCase):
+    """A job whose target gives no answer is let go of after a while, so that it does not hold the
+    window to its lease; a silence shorter than that costs the job nothing."""
+
+    def test_a_job_that_could_never_start_does_not_hold_the_window_to_its_lease(self):
+        night = Night(self, WINDOW + VAULT,
+                      prepare=lambda world: setattr(world.machines['vault'], 'reachable', False))
+        window = night.finish()
+        self.assertEqual(night.outcomes(), {'vault': ('failed', 'not_started')})
+        self.assertEqual(window.result, 'failed')
+        self.assertIn('vault', night.attempt('vault').note)
+        self.assertLess(night.world.now, OPENS + 30 * MINUTE)     # the lease is an hour
+
+    def test_a_brief_outage_at_the_start_does_not_cost_the_job(self):
+        night = Night(self, WINDOW + VAULT,
+                      prepare=lambda world: setattr(world.machines['vault'], 'reachable', False))
+        night.run_to(OPENS + 7 * MINUTE)         # shorter than the release
+        night.world.machines['vault'].reachable = True
+        self.assertEqual(night.finish().result, 'ok', night.describe())
+        self.assertEqual(night.outcomes(), {'vault': ('ok', 'ok')})
+
+
+    def test_a_job_whose_turn_has_not_come_is_not_released_for_its_silent_target(self):
+        """It waits for another job. By the time that one has ended, the target may answer again."""
+        first = VAULT + 'slot = "vault"\n'
+        late = first.replace('name = "vault"', 'name = "vault-late"') + 'needs = ["photos"]\n'
+
+        def prepare(world):
+            photos(duration_s=25 * MINUTE)(world)
+            world.machines['vault'].reachable = False
+
+        night = Night(self, WINDOW + first + PHOTOS + late, prepare=prepare)
+        night.run_to(OPENS + 20 * MINUTE)
+        self.assertEqual(night.outcomes()['vault'], ('failed', 'not_started'))
+        self.assertEqual(str(night.attempt('vault-late').state), 'waiting', night.describe())
+        night.world.machines['vault'].reachable = True
+        night.finish()
+        self.assertEqual(night.outcomes()['vault-late'], ('ok', 'ok'), night.describe())
+
+    def test_a_silence_nobody_listened_to_does_not_count(self):
+        """The vault gave no answer when its first job was due, and that job was let go. Nobody
+        asked the vault after that, until a second job there had its turn. One unanswered try then
+        is the beginning of a silence, and not the end of a long one."""
+        first = VAULT + 'slot = "vault"\n'        # beside the photos, so that it is tried all the time
+        late = first.replace('name = "vault"', 'name = "vault-late"') + 'needs = ["photos"]\n'
+
+        def prepare(world):
+            photos(duration_s=25 * MINUTE)(world)
+            world.machines['vault'].reachable = False
+
+        night = Night(self, WINDOW + first + PHOTOS + late, prepare=prepare)
+        night.run_to(OPENS + 15 * MINUTE)
+        self.assertEqual(night.outcomes()['vault'], ('failed', 'not_started'))
+        night.world.machines['vault'].reachable = True      # and nobody asks it
+        night.run_to(OPENS + 24 * MINUTE)
+        night.world.machines['vault'].reachable = False     # when the second job is due
+        night.run_to(OPENS + 31 * MINUTE)
+        self.assertEqual(str(night.attempt('vault-late').state), 'waiting', night.describe())
+        night.world.machines['vault'].reachable = True
+        night.finish()
+        self.assertEqual(night.outcomes()['vault-late'], ('ok', 'ok'), night.describe())
+
+
+class AskAgainAfterGivingUp(unittest.TestCase):
+    """A run the window has given up is asked to stop again and again while it is seen running, and
+    not at all while its target is silent."""
+
+    def test_a_run_that_ignored_its_stop_is_asked_again_while_it_is_seen_running(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=3 * HOUR, ignores_term=True))
+        night.run_until_is('photos', State.LOST)
+        unit = f'hostnap-{night.attempt("photos").id}.service'
+        before = stops_asked(night, unit)
+        night.run(5 * MINUTE)
+        self.assertGreaterEqual(stops_asked(night, unit) - before, 4)     # about once a minute
+        night.finish()
+        self.assertGreater(night.world.now, OPENS + 3 * HOUR)
+
+    def test_a_given_up_run_on_a_silent_target_is_not_asked_forever(self):
+        night = Night(self, ONE['photos'].replace('30m', '5h'), prepare=photos(duration_s=3 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        night.world.machines[NAS].reachable = False
+        night.run_until_is('photos', State.LOST)
+        unit = f'hostnap-{night.attempt("photos").id}.service'
+        before = stops_asked(night, unit)
+        night.run(5 * MINUTE)
+        self.assertEqual(stops_asked(night, unit), before)
+        night.finish()
+        self.assertEqual(night.outcomes()['photos'], ('lost', 'target_stopped'))
+
+
+class Retries(unittest.TestCase):
+    """A job that ended badly for a reason that may pass runs again, if its owner allows it. The
+    first failure stays on record, the retry gets a name of its own, and the tries are frozen into
+    the plan when the window opens."""
+
+    def test_a_busy_job_runs_again_after_the_wait(self):
+        def busy_once(world):
+            world.machines[NAS].services['save-database.service'] = Service(Program(6 * MINUTE))
+            world.after(30 * MINUTE, lambda: world.machines[NAS].start_service('save-database.service'))
+        night = Night(self, WINDOW + DATABASE + 'retries = 1\nretry_backoff = "5m"\n', prepare=busy_once)
+        night.repeats_allowed = True
+        with mock.patch.object(backup.RemoteHost, 'service_busy', return_value=False):
+            self.assertEqual(night.finish().result, 'ok', night.describe())
+        self.assertEqual([(str(one.state), one.outcome) for one in night.window().attempts],
+                         [('failed', 'busy'), ('ok', 'ok')])
+
+    def test_a_job_that_exits_badly_runs_again(self):
+        night = Night(self, WINDOW + PHOTOS + 'retries = 1\n',
+                      prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        night.run_until(lambda: night.process.part.history()
+                        and night.window().attempts[0].ended_at is not None)
+        night.world.machines[NAS].programs[SAVE_PHOTOS] = Program(2 * MINUTE)     # the program is fixed
+        self.assertEqual(night.finish().result, 'ok', night.describe())
+        attempts = night.window().attempts
+        self.assertEqual([(str(one.state), one.outcome) for one in attempts],
+                         [('failed', 'exit_code'), ('ok', 'ok')])
+        first, second = attempts
+        self.assertNotEqual(first.id, second.id)
+        self.assertNotEqual(first.run.get('unit'), second.run.get('unit'))
+        self.assertEqual(night.starts('save-photos'), 2)
+
+    def test_a_job_that_needs_one_that_runs_again_waits_for_it(self):
+        window = WINDOW + PHOTOS + 'retries = 1\n' + DATABASE + 'needs = ["photos"]\n'
+        night = Night(self, window, prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        night.run_until(lambda: night.process.part.history()
+                        and night.window().attempts[0].ended_at is not None)
+        night.world.machines[NAS].programs[SAVE_PHOTOS] = Program(2 * MINUTE)     # the program is fixed
+        self.assertEqual(night.finish().result, 'ok', night.describe())
+        self.assertEqual([(one.job, str(one.state)) for one in night.window().attempts],
+                         [('photos', 'failed'), ('database', 'ok'), ('photos', 'ok')])
+
+    def test_a_job_whose_need_failed_every_try_is_skipped(self):
+        window = WINDOW + PHOTOS + 'retries = 1\n' + DATABASE + 'needs = ["photos"]\n'
+        night = Night(self, window, prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        self.assertEqual(night.finish().result, 'failed', night.describe())
+        self.assertEqual([(one.job, str(one.state), one.outcome) for one in night.window().attempts],
+                         [('photos', 'failed', 'exit_code'), ('database', 'skipped', 'need_failed'),
+                          ('photos', 'failed', 'exit_code')])
+
+    def test_a_window_counts_a_backup_that_ran_twice_once(self):
+        night = Night(self, WINDOW + PHOTOS + 'retries = 1\n',
+                      prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        night.run_until(lambda: night.process.part.history() and len(night.window().attempts) == 2)
+        with night.process.store.read() as tx:
+            texts = [blocker.reason for blocker in backup._window_blockers(tx)]
+        self.assertEqual(texts, ['The backup window "nightly" is open: 1 of 1 backups are not finished yet.'])
+        night.finish()
+
+    def test_every_retry_waits_twice_as_long_as_the_last(self):
+        night = Night(self, WINDOW + PHOTOS + 'retries = 2\nretry_backoff = "10m"\n',
+                      prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        self.assertEqual(night.finish().result, 'failed', night.describe())
+        attempts = night.window().attempts
+        self.assertEqual(len(attempts), 3)
+        first, second, third = attempts
+        wait_first = second.started_at - first.ended_at
+        wait_second = third.started_at - second.ended_at
+        self.assertGreaterEqual(wait_first, 10 * MINUTE)
+        self.assertGreater(wait_second, 1.5 * wait_first)
+
+    def test_a_retry_does_not_start_after_the_start_deadline(self):
+        window = WINDOW + 'start_deadline = "10m"\n' + PHOTOS + 'retries = 1\nretry_backoff = "30m"\n'
+        night = Night(self, window, prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        self.assertEqual(night.finish().result, 'failed', night.describe())
+        self.assertEqual(len(night.window().attempts), 1)
+        self.assertEqual(night.outcomes()['photos'], ('failed', 'exit_code'))
+        self.assertEqual(night.starts('save-photos'), 1)
+
+    def test_a_stopped_job_is_not_retried(self):
+        """A stop, a timeout, a failed proof, a reboot or a cut-off is not a reason to run again."""
+        night = Night(self, WINDOW + PHOTOS.replace('30m', '5m') + 'retries = 3\n',
+                      prepare=photos(duration_s=float('inf')))
+        self.assertEqual(night.finish().result, 'failed', night.describe())
+        self.assertEqual(night.outcomes()['photos'], ('failed', 'time_limit'))
+        self.assertEqual(len(night.window().attempts), 1)
+        self.assertEqual(night.starts('save-photos'), 1)
+
+    def test_the_number_of_tries_is_frozen_when_the_window_opens(self):
+        night = Night(self, WINDOW + PHOTOS + 'retries = 1\n',
+                      prepare=photos(duration_s=2 * MINUTE, exit_code=1))
+        night.repeats_allowed = True
+        night.run_until(lambda: night.process.part.history()
+                        and night.window().attempts[0].ended_at is not None)
+        night.down(2 * MINUTE)                    # the configuration changes while hostnap is down
+        night.config = config(WINDOW + PHOTOS + 'retries = 2\n')
+        night.run(10 * MINUTE)
+        attempts = night.window().attempts
+        self.assertEqual(len(attempts), 2)        # the frozen plan allows one retry, not two
+        self.assertEqual([one.outcome for one in attempts], ['exit_code', 'exit_code'])
 
 
 class IsolationAndBounds(unittest.TestCase):
@@ -1114,10 +1320,10 @@ class IsolationAndBounds(unittest.TestCase):
         window = night.finish()
         self.assertEqual(night.outcomes(), {'vault': ('failed', 'not_started'), 'photos': ('ok', 'ok'),
                                             'guests': ('ok', 'ok')})
-        self.assertEqual(window.result, 'abandoned')
+        self.assertEqual(window.result, 'partial')
         self.assertIn('vault', night.attempt('vault').note)
         work_s = 25 * MINUTE
-        self.assertLess(night.world.now, OPENS + work_s + HOUR + IDLE_S + 5 * MINUTE)
+        self.assertLess(night.world.now, OPENS + work_s + 30 * MINUTE)
 
     def test_a_job_in_a_guest_that_stays_off_fails_after_a_quarter_of_an_hour(self):
         night = Night(self, WINDOW + PHOTOS + GUEST, prepare=lambda world: setattr(
@@ -1264,7 +1470,7 @@ class IsolationAndBounds(unittest.TestCase):
     def test_nothing_is_started_for_a_window_that_was_just_given_up(self):
         night = Night(self, WINDOW + VAULT, awake=True, prepare=lambda world: setattr(
             world.machines['vault'], 'reachable', False))
-        night.run_to(OPENS + 30 * MINUTE)
+        night.run_to(OPENS + 8 * MINUTE)     # after the settle, before a never-dispatched job is released
         with night.store.tx() as tx:
             tx.execute('UPDATE windows SET lease_until = ?', tx.now - 1)
         night.world.machines['vault'].reachable = True

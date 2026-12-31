@@ -1466,6 +1466,18 @@ class LookingTest(ServerCase):
             tx.execute("UPDATE attempts SET state = 'ok'")
         self.assertEqual(good()[0]['at'], 2000.0)
 
+    def test_last_good_backup_counts_a_retry_and_not_the_failure_before_it(self) -> None:
+        self.ask('POST', '/v1/backup/run', {'window': 'nightly'})
+        with self.lab.store.tx() as tx:
+            tx.execute("UPDATE attempts SET state = 'ok', ended_at = 1000.0 WHERE id LIKE '%4001%'")
+            tx.execute("UPDATE attempts SET state = 'failed', outcome = 'exit_code', ended_at = 2000.0 "
+                       "WHERE id LIKE '%4002%'")
+            tx.execute("INSERT INTO attempts (id, window_id, job, handle, state, ended_at) "
+                       "SELECT id || '-again', window_id, job, handle, 'ok', 3000.0 FROM attempts "
+                       "WHERE id LIKE '%4002%'")
+        good = self.ask('GET', '/v1/status').json['backup']['last_good']
+        self.assertEqual(good[0]['at'], 3000.0)
+
     def test_events_page_by_page(self) -> None:
         with self.lab.store.tx() as tx:
             start = tx.last_seq()

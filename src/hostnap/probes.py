@@ -191,7 +191,8 @@ class Probes:
         for guest in view.guests:
             config = self._host.guest(guest.vmid)
             label = _label(guest.vmid, config, guest.name)
-            for check in (self._presence, self._boot_policy, self._frozen, self._tag, self._traffic, self._lock):
+            for check in (self._presence, self._boot_policy, self._frozen, self._tag, self._traffic,
+                          self._lock):
                 found += _collected(f'{check.__name__.strip("_")}:{guest.vmid}',
                                     partial(check, look, guest, config, label))
         present = {guest.vmid for guest in view.guests}

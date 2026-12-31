@@ -1656,7 +1656,8 @@ class Reasons(EngineTest):
         checks = ('[[host.check]]\nname = "backlog"\ncommand = ["/opt/backlog"]\nkind = "job"')
         lab = self.lab(config(more=checks))
         busy = False
-        lab.simulation.runner.programs['backlog'] = lambda *_: Finished(0, f'{{"busy": {str(busy).lower()}}}', '')
+        answer = f'{{"busy": {str(busy).lower()}}}'
+        lab.simulation.runner.programs['backlog'] = lambda *_: Finished(0, answer, '')
         lab.world.person_works('vzdump', '4101', 15 * MINUTE)
         lab.run(8 * MINUTE)
         self.assertTrue(any(reason.kind is Kind.JOB and 'backup' in reason.text.lower()

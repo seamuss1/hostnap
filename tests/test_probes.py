@@ -1016,7 +1016,8 @@ class WithTheEngineTest(unittest.TestCase):
         self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'guest-onboot:4101'}))
         self.assertEqual(lab.events('fault-tolerated'), [])
         lab.until(Phase.ASLEEP, 15 * MINUTE)
-        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')], ['guest-onboot:4101'])
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')],
+                         ['guest-onboot:4101'])
 
     def test_a_guest_with_unreadable_counters_is_skipped_after_its_fault_is_due(self) -> None:
         lab = self.lab(idle='5m')
@@ -1024,7 +1025,8 @@ class WithTheEngineTest(unittest.TestCase):
         lab.run(HOUR - MINUTE)
         self.assertEqual((lab.phase, lab.keys()), (Phase.AWAKE, {'traffic-unread:4001'}))
         lab.until(Phase.ASLEEP, 12 * MINUTE)
-        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')], ['traffic-unread:4001'])
+        self.assertEqual([event.detail['key'] for event in lab.events('fault-tolerated')],
+                         ['traffic-unread:4001'])
 
     def traffic_lab(self) -> engine.Lab:
         settings = engine.config(idle='10m')
@@ -1059,7 +1061,7 @@ class WithTheEngineTest(unittest.TestCase):
         lab = self.traffic_lab()
         lab.run(8 * MINUTE)
         lab.world.set_traffic(4101, 80 * KIB)
-        self.assertTrue(lab.run(2 * MINUTE, lambda: 'traffic:4101' in lab.keys()))
+        self.assertTrue(lab.run(2 * MINUTE, lambda: 'traffic:4101' in lab.keys()))  # noqa: SIM118 (a set from a method)
         self.assertIsNone(lab.engine.snapshot.idle_s)
         lab.world.set_traffic(4101, 500)
         lab.run(9 * MINUTE)

@@ -984,7 +984,8 @@ class Engine:
         # started the guests again.
         own_doing = look.mono < self._own_doing_until
         if any(one.kind is not Kind.JOB and not one.detail.get('preserve_idle')
-               and not (one.settling and own_doing) and not self._is_brief(one, look) for one in now.standing):
+               and not (one.settling and own_doing) and not self._is_brief(one, look)
+               for one in now.standing):
             self._quiet_since = None
         elif self._quiet_since is None or not (looked and same_boot and same_mode):
             self._quiet_since = look.mono

@@ -363,8 +363,8 @@ class Engine:
 
     def __init__(self, config: Config, store: Store, clock: Clock, pve: PveClient, panel: PowerPanel,
                  parts: Sequence[Part], *, ssh: RemoteHost | None = None, hooks: HookRunner) -> None:
-        """``ssh`` leads to the host itself and is only used to read its boot id. ``hooks`` runs the
-        owner's own programs at the four fixed moments."""
+        """``ssh`` reads the host's boot identity and shutdown state. ``hooks`` runs the owner's own
+        programs at the four fixed moments."""
         self._config = config
         self._host = config.host
         self._sleep = config.host.sleep
@@ -559,7 +559,8 @@ class Engine:
             power = self._panel.read(shutdown_accepted_at=off_since, drill=op.drill)
             if power.power is Power.OFF:
                 return PveView(self._clock.now(), Power.OFF, False, watts=power.watts), power
-        view = self._pve.view()
+        configs = frozenset(guest.vmid for guest in self._host.guests if guest.expected_onboot is not None)
+        view = self._pve.view(configs=configs) if configs and op.phase is Phase.AWAKE else self._pve.view()
         answer = ApiAnswer(view.at, view.booted_at) if view.api else None
         power = self._panel.read(answer, shutdown_accepted_at=off_since, drill=op.drill)
         return replace(view, power=Power.ON if view.api else power.power, watts=power.watts), power
@@ -640,7 +641,10 @@ class Engine:
         since, counts, until = look.now - (look.mono - first), True, blocker.until
         if blocker.kind is Kind.FAULT:
             fault = tx.fault_seen(blocker.key, blocker.reason, blocker.detail)
-            since, until = fault.first_seen, fault.first_seen + self._sleep.fault_tolerance_s
+            tolerance_s = blocker.fault_tolerance_s
+            if tolerance_s is None:
+                tolerance_s = self._sleep.fault_tolerance_s
+            since, until = fault.first_seen, fault.first_seen + tolerance_s
             counts = fault.tolerated_at is None and tx.now < until
             if fault.tolerated_at is None and not counts:
                 tx.fault_tolerated(blocker.key)
@@ -661,7 +665,7 @@ class Engine:
             # Most checks need the host. Only what is looked at in every tick can be called repaired.
             # The cluster watch looks while the host sleeps, so its fault is over when it is not found.
             keys |= {fault.key for fault in tx.faults()
-                     if not fault.key.startswith(('power-', 'tick', 'cluster-watch'))}
+                     if not fault.key.startswith(('power-', 'tick', 'cluster-watch', 'history-budget'))}
         for fault in tx.settle_faults(keys):
             tx.event('fault-cleared', f'This is over: {fault.reason}', {'key': fault.key})
 
@@ -669,8 +673,15 @@ class Engine:
         """What only the engine knows. The limits on how often to sleep delay it and leave the idle
         time alone; they are no use."""
         name, found = self._host.name, []
+        budget = self._config.controller.history_budget
+        if budget is not None and self._store.durable:
+            used = tx.history_bytes()
+            if used * 5 >= budget * 4:
+                found.append(Blocker(Kind.FAULT, 'history-budget',
+                                     f'The database uses {used / budget:.0%} of its history budget.',
+                                     fault_tolerance_s=0.0))
         if op.phase not in (Phase.AWAKE, Phase.UNKNOWN) or look.view.power is Power.OFF:
-            return []
+            return found
         unseen = self._unseen(look.view)
         if unseen:
             why = f' {look.view.errors[0]}' if look.view.errors else ''
@@ -809,8 +820,10 @@ class Engine:
         # Only hostnap's own limits keep it on, or sleeps that fail. The owner has heard of those already.
         limited = {one.key for one in now.standing} <= LIMITS and (
             bool(now.standing) or tx.get(DRAIN_FAILURES) is not None)
+        scheduled_backup = any(one.key.startswith('backup-window:') for one in now.standing)
         conditions = {
-            'awake-long': (up and not used and not virtual, self._sleep.awake_alert_s),
+            'awake-long': (up and not used and not virtual and not scheduled_backup,
+                           self._sleep.awake_alert_s),
             'hold-long': (held, self._sleep.lease_alert_s),
             'not-joined': (view.api and isinstance(view, PveView) and view.joined is False, NOT_JOINED_S),
             'power-unknown': (view.power is Power.UNKNOWN and not now.power.findings
@@ -969,8 +982,8 @@ class Engine:
         # After a job has cancelled a drain, measuring begins anew only because hostnap itself has
         # started the guests again.
         own_doing = look.mono < self._own_doing_until
-        if any(one.kind is not Kind.JOB and not (one.settling and own_doing) and not self._is_brief(one, look)
-               for one in now.standing):
+        if any(one.kind is not Kind.JOB and not one.detail.get('preserve_idle')
+               and not (one.settling and own_doing) and not self._is_brief(one, look) for one in now.standing):
             self._quiet_since = None
         elif self._quiet_since is None or not (looked and same_boot and same_mode):
             self._quiet_since = look.mono
@@ -1425,22 +1438,25 @@ class Engine:
         if now.off:
             return self._fell_asleep(now)
         late = op.deadline is None or now.look.now >= op.deadline
-        if view.api:
-            if self._is_later_boot(op, view):
+        asked = op.sent.get('power-off', op.intents.get('power-off'))
+        if view.api and asked is not None:
+            if view.booted_at is not None and view.booted_at > asked and self._is_later_boot(op, view):
                 return self._cancel(now, f'{name} went down and is on again already.', _End.UNDONE)
             against = self._why_not(now)
             if op.step == 'not-sent' and against is not None:
                 return self._cancel(now, *against)      # nothing has left, so it is not too late
-            if self._age(op.sent.get('power-off', op.intents['power-off'])) >= self._sleep.lost_after_s:
-                return self._lost_request(now)
+            if self._age(asked) >= self._sleep.lost_after_s:
+                if self._can_settle_off(now):
+                    return self._lost_request(now)
+                return self._check_s
             if against is None and not late and self._may_ask_again(now):
                 return self._ask_power_off_again(now)
-        elif self._out_of_sight_s >= STALL_S:
+        elif not view.api and self._out_of_sight_s >= STALL_S:
             if op.step == 'not-sent':
                 return self._lost_sight(now)
             # Nothing can show that it is off. Once it has had its time, turning it on does no harm. Not
             # the deadline counts: that is renewed for an hour while the last reading was still fresh.
-            if self._age(op.intents['power-off']) >= self._sleep.off_timeout_s \
+            if asked is not None and self._age(asked) >= self._sleep.off_timeout_s \
                     and (woken := self._wake_if_asked(now)) is not None:
                 return woken
         if op.attempts == 0 and self._was_away(now):
@@ -1459,7 +1475,23 @@ class Engine:
             return False
         if any(one.kind is Kind.FAULT or one.settling for one in self._relevant(now)):
             return False
-        return op.step == 'not-sent' or self._age(op.intents['ask-off']) >= ASK_AGAIN_S
+        last = op.intents.get('ask-off', op.intents.get('power-off'))
+        return op.step == 'not-sent' or (last is not None and self._age(last) >= ASK_AGAIN_S)
+
+    def _can_settle_off(self, now: _Now) -> bool:
+        """An old request may still be in flight. Look for a working Proxmox node and respect
+        any direct evidence that the operating system is still changing state."""
+        view = now.view
+        if not now.ready or view.tasks is None or view.guests is None or any(
+                guest.status not in ('running', 'stopped') for guest in view.guests):
+            return False
+        if self._ssh is None:
+            return True
+        try:
+            state = self._ssh.ask('systemctl is-system-running').out.strip()
+        except HostnapError:
+            return True
+        return state not in ('initializing', 'starting', 'maintenance', 'stopping', 'offline', 'unknown')
 
     def _lost_request(self, now: _Now) -> float:
         """If hostnap ended before it knew how its request went, the host has refused nothing. Then this is a
@@ -1482,7 +1514,7 @@ class Engine:
             return
         with self._store.tx() as tx:
             if op.attempts == 0:
-                lasted = _span(tx.age(op.intents['power-off']))
+                lasted = _span(tx.age(op.intents.get('power-off', op.started)))
                 tx.event('power-off-slow', f'{name} is still not off {lasted} after it was to shut down. '
                          f'hostnap never cuts the power; it keeps waiting. Look at the screen of {name}. '
                          f'{now.power.text}')
@@ -1836,13 +1868,16 @@ class Engine:
 
     # --- which boot is it -------------------------------------------------------------------
 
-    def _boot_id(self) -> str:
-        """'' if it cannot be read: the time of the boot then has to do."""
+    def _boot_id(self, *, reject_invalid: bool = False) -> str:
+        """Return '' if SSH is unavailable. When checking a restart, a malformed answer can be
+        rejected instead of falling back to the boot time."""
         if self._ssh is None:
             return ''
         try:
             return self._ssh.boot_id()
         except HostnapError as error:
+            if reject_invalid and isinstance(error, Unavailable) and error.code == 'bad_boot_id':
+                raise
             log.warning('the boot id of %s cannot be read: %s', self._host.name, error)
             return ''
 
@@ -1850,7 +1885,10 @@ class Engine:
         """Has the host started again since the drain began? The boot ids decide if both are known."""
         if op.boot_time is None or view.booted_at is None or view.booted_at <= op.boot_time + SAME_BOOT_S:
             return False
-        boot_id = self._boot_id() if op.boot_id else ''
+        try:
+            boot_id = self._boot_id(reject_invalid=True) if op.boot_id else ''
+        except Unavailable:
+            return False
         return boot_id != op.boot_id if boot_id else True
 
     def _is_new_boot(self, op: Operation, view: HostView) -> bool:

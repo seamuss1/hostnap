@@ -411,7 +411,7 @@ class TickLimit(unittest.TestCase):
         without = tick_limit_s(replace(cluster, backup=plain.backup))
         self.assertGreater(tick_limit_s(cluster), without)
         no_ssh = replace(cluster, host=replace(cluster.host, ssh=None))
-        self.assertGreater(tick_limit_s(cluster), tick_limit_s(no_ssh))
+        self.assertEqual(tick_limit_s(cluster) - tick_limit_s(no_ssh), 2 * cluster.host.ssh.timeout_s)
 
 
 class FakeRunner:

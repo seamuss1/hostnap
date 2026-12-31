@@ -191,7 +191,7 @@ class Probes:
         for guest in view.guests:
             config = self._host.guest(guest.vmid)
             label = _label(guest.vmid, config, guest.name)
-            for check in (self._presence, self._frozen, self._tag, self._traffic, self._lock):
+            for check in (self._presence, self._boot_policy, self._frozen, self._tag, self._traffic, self._lock):
                 found += _collected(f'{check.__name__.strip("_")}:{guest.vmid}',
                                     partial(check, look, guest, config, label))
         present = {guest.vmid for guest in view.guests}
@@ -208,7 +208,10 @@ class Probes:
     def _presence(self, look: Look, guest: GuestState, config: GuestConfig | None,
                   label: str) -> Iterator[Blocker]:
         """Guests that count as use by running at all. A stopped guest never matters, listed or not."""
-        if guest.running and config is None:
+        if guest.paused:
+            yield Blocker(Kind.UNSAFE, f'guest-paused:{guest.vmid}',
+                          f'{label} is paused in Proxmox. Resume it or stop it before the host can sleep.')
+        elif guest.running and config is None:
             yield Blocker(Kind.IN_USE, f'guest-unlisted:{guest.vmid}',
                           f'{label} is running and is not in the configuration, so it counts as use.')
         elif guest.running and config is not None and config.role is Role.ON_DEMAND:
@@ -216,6 +219,18 @@ class Probes:
                           f'{label} is running, and it counts as use for as long as it runs.')
         elif guest.status not in {'running', 'stopped', 'prelaunch'}:
             yield self._unread(look.view, f'guest:{guest.vmid}', f'It is not known whether {label} runs')
+
+    def _boot_policy(self, look: Look, guest: GuestState, config: GuestConfig | None,
+                     label: str) -> Iterator[Blocker]:
+        if look.phase is not Phase.AWAKE or config is None or config.expected_onboot is None \
+                or guest.onboot is config.expected_onboot:
+            return
+        wanted = 'enabled' if config.expected_onboot else 'disabled'
+        what = 'could not be read' if guest.onboot is None else f'differs from the expected value ({wanted})'
+        parked = guest.status == 'stopped'
+        key = 'guest-onboot-stopped' if parked else 'guest-onboot'
+        yield Blocker(Kind.FAULT, f'{key}:{guest.vmid}', f'The Proxmox autostart of {label} {what}.',
+                      fault_tolerance_s=0.0 if parked else None)
 
     def _frozen(self, look: Look, guest: GuestState, config: GuestConfig | None,
                 label: str) -> Iterator[Blocker]:
@@ -418,7 +433,7 @@ class Probes:
             return
         yield Blocker(Kind.FAULT, f'check-failed:{check.name}',
                       f'Your check "{check.name}" {problem}. Try its command by hand, as the user that '
-                      'hostnapd runs as.')
+                      'hostnapd runs as.', {'preserve_idle': True} if check.kind is Kind.JOB else {})
 
     def _unread(self, view: HostView, what: str, sentence: str) -> Blocker:
         """The key follows what is missing. The causes are only quoted: they change from one look
@@ -563,11 +578,11 @@ def _collected(what: str, check: Callable[[], Iterable[Blocker]]) -> list[Blocke
 
 
 def _has_somebody_to_ask(check: CheckConfig, view: HostView) -> bool:
-    """A check that asks a guest has nobody to ask while that guest is down. If the guests cannot be
-    seen, it is asked: its failure is then one finding more, and its answer may be the only news."""
+    """A check that asks a guest has nobody to ask while it is down or paused. If the guests cannot
+    be seen, its answer may be the only news, so hostnap still asks."""
     if check.guest is None or view.guests is None:
         return True
-    return any(guest.vmid == check.guest and guest.running for guest in view.guests)
+    return any(guest.vmid == check.guest and guest.running and not guest.paused for guest in view.guests)
 
 
 def _busy(finished: Finished) -> bool | None:

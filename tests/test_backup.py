@@ -521,6 +521,23 @@ class Opening(unittest.TestCase):
             self.assertEqual((night.process.part.history(), night.world.host.boots), ([], 0))
         self.assertEqual(night.finish().result, 'ok')
 
+    def test_the_next_day_window_opens_after_an_abandoned_run(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=20 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        previous = night.window()
+        night.world.machines[NAS].reachable = False
+        with night.store.tx() as tx:
+            tx.execute('UPDATE windows SET lease_until = ? WHERE id = ?', tx.now - 1, previous.id)
+        night.run_until_closed()
+        self.assertEqual(night.window().result, 'abandoned')
+        night.world.machines[NAS].reachable = True
+        night.run(DAY + MINUTE, lambda: night.window().id != previous.id)
+        following = night.window()
+        self.assertNotEqual(following.id, previous.id)
+        self.assertNotEqual(following.local_date, previous.local_date)
+        self.assertEqual([event.cause for event in night.events('window-opened', 'window-abandoned')],
+                         ['window-opened', 'window-abandoned', 'window-opened'])
+
     def test_a_host_that_cannot_be_woken_ends_the_window_at_the_start_deadline(self):
         night = Night(self, prepare=lambda world: setattr(world.host, 'hangs_in_post', True))
         night.run_until(lambda: night.process.part.history() != [])
@@ -956,6 +973,43 @@ class NeverCutOff(unittest.TestCase):
         night.finish()
         self.assertEqual(night.outcomes()['photos'], ('lost', 'ok'))
         self.assertEqual(night.window().result, 'failed')
+
+    def test_an_overdue_window_waits_for_an_interrupted_drain_to_recover(self):
+        night = Night(self, ONE['photos'], prepare=photos(duration_s=20 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        night.run(6 * MINUTE)
+        process, window = night.process, night.window()
+        night.world.machines[NAS].reachable = False
+        with night.store.tx() as tx:
+            tx.execute('UPDATE windows SET lease_until = ? WHERE id = ?', tx.now - 1, window.id)
+        view = process.pve.view()
+        clock = process.clock
+        look = Look(view, Phase.RESTORING, clock.now(), clock.monotonic(), Mode.ARMED)
+        process.part.blockers(look)
+        self.assertNotEqual(night.window().state, backup.WindowState.CLOSED)
+        self.assertEqual(night.events('window-abandoned'), [])
+        night.run_until_closed()
+        self.assertEqual(night.window().result, 'abandoned')
+
+    def test_a_live_window_releases_its_hold_at_the_limit_but_active_work_still_blocks(self):
+        def prepare(world):
+            world.machines[NAS].programs.update({SAVE_PHOTOS: Program(74 * MINUTE),
+                                                 '/usr/local/bin/verify-photos': Program(25 * MINUTE,
+                                                                                         ignores_term=True)})
+
+        plan = (WINDOW + 'start_deadline = "10m"\nhard_stop = "90m"\n'
+                + PHOTOS.replace('30m', '75m') + VERIFY)
+        night = Night(self, plan, prepare=prepare)
+        night.run_until_is('photos', State.RUNNING)
+        night.run(OPENS + 89 * MINUTE - night.world.now)
+        self.assertIn('backup-window', {one.key.partition(':')[0] for one in night.process.found})
+        self.assertEqual(night.world.entries('host.shutdown'), [])
+        night.run_until_closed()
+        self.assertEqual(night.window().result, 'abandoned')
+        self.assertNotIn('backup-window', {one.key.partition(':')[0] for one in night.process.found})
+        self.assertIn('backup', {one.key.partition(':')[0] for one in night.process.found})
+        self.assertEqual(night.world.entries('host.shutdown'), [])
+        night.finish()
 
     def test_the_hard_stop_ends_the_window_and_not_the_run(self):
         """The check of the backup is what can still run then: the jobs themselves have to fit. The

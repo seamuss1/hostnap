@@ -718,7 +718,8 @@ class BackupWindow:
         stalled = tx.now >= window.lease_until and not (window.state is WindowState.OPENING and still_waiting)
         if not unfinished:
             _close(tx, window, window.attempts, abandoned=False)
-        elif stalled and self._has_listened(look):
+        elif stalled and look.phase is not Phase.RESTORING and self._has_listened(look):
+            # A recovering host has not yet had a chance to answer for its runs.
             _give_up(tx, unfinished)
             _close(tx, window, _attempts(tx, 'WHERE a.window_id = ?', window.id), abandoned=True)
 

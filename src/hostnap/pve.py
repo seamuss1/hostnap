@@ -196,10 +196,10 @@ class PveClient:
         look._ends = min(self._ends, self._clock.monotonic() + LOOK_S)
         return look
 
-    def view(self, *, configs: bool = False) -> PveView:
+    def view(self, *, configs: bool | Collection[int] = False) -> PveView:
         """Everything about the host now. Never raises for a failed read: the field is None and
-        ``errors`` says why. ``configs`` also reads each guest's configuration, for ``onboot``.
-        Takes ``LOOK_S`` at most, even if the host is lost half way or has many guests."""
+        ``errors`` says why. Read ``onboot`` for the guests in ``configs``, or for every guest when
+        it is True. Takes ``LOOK_S`` at most, even if the host is lost half way or has many guests."""
         look = self.limited()
         try:
             return look._view(configs)
@@ -211,7 +211,7 @@ class PveClient:
         every look at the cluster of a sleeping host begins with the host and waits out its silence."""
         self._first = look._first
 
-    def _view(self, configs: bool) -> PveView:
+    def _view(self, configs: bool | Collection[int]) -> PveView:
         errors: list[str] = []
         try:
             cluster = self.cluster()
@@ -376,7 +376,7 @@ class PveClient:
             devices=tuple(str(data[key]) for key in sorted(data) if re.fullmatch(r'(?:hostpci|dev)\d+', key)),
             tags=_tags(data.get('tags')), memory=_whole(data.get('memory')))
 
-    def _guests(self, errors: list[str], configs: bool) -> tuple[GuestState, ...]:
+    def _guests(self, errors: list[str], configs: bool | Collection[int]) -> tuple[GuestState, ...]:
         self._check_sight()
         listed = []     # both lists first: guests that are known stay known if the host is lost now
         for type in GUEST_TYPES:
@@ -386,7 +386,8 @@ class PveClient:
                     raise Unavailable(f'{self.node} listed a guest without a number.')
                 if not _flag(row.get('template')):
                     listed.append((vmid, type, row))
-        return tuple(self._listed_guest(vmid, type, row, errors, configs)
+        return tuple(self._listed_guest(vmid, type, row, errors,
+                                        configs if isinstance(configs, bool) else vmid in configs)
                      for vmid, type, row in sorted(listed, key=lambda guest: guest[0]))
 
     def _listed_guest(self, vmid: int, type: str, row: Mapping[str, Any], errors: list[str],

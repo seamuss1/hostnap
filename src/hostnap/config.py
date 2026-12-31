@@ -510,6 +510,9 @@ def _defaults(kind: type[Any]) -> Any:
 class ControllerConfig:
     """[controller]: the small machine hostnap runs on."""
     state_dir: Path = _setting(_absolute_path, 'where the database lives', default=Path('/var/lib/hostnap'))
+    history_budget: int | None = _setting(
+        _amount(MIB, 1024 * 1024 * MIB), 'warn when the database uses 80% of this space; no size limit is enforced',
+        unit='bytes', default=None)
     time_zone: ZoneInfo | None = _setting(
         _zone, 'the zone all times of day are in; needed as soon as there is one', default=None)
     check_every_s: float = _setting(
@@ -757,6 +760,8 @@ class GuestConfig:
                                      unit='duration', inherit='host.sleep.guest_stop_timeout')
     traffic_limit: int = _setting(_amount(1, 1024 * MIB, per_second=True), 'traffic above this counts as use',
                                   unit='bytes/s', inherit='host.sleep.traffic_limit')
+    expected_onboot: bool | None = _setting(
+        _yes_no, 'report when the Proxmox autostart setting differs from this value', default=None)
     reclaimable: bool = _setting(_yes_no, 'a GPU claim may shut it down, never by force', default=False)
     idle_stop_s: float | None = _setting(
         _duration(MINUTE, DAY), 'after this long without traffic above its limit, a console, or a wish, '

@@ -298,7 +298,7 @@ def tick_limit_s(config: Config) -> float:
         # idle stops.
         5 * (WRITE_S * endpoints + QUESTIONS * question),
         getattr(power, 'timeout_s', 0.0),                       # switching on, or off through the BMC
-        host.ssh.timeout_s if host.ssh else 0.0,                # the boot id
+        2 * host.ssh.timeout_s if host.ssh else 0.0,            # boot id and system state
         LOCK_WAIT_S,                                            # another thread uses the database
     ]
     for job in [job for window in config.backup.windows for job in window.jobs]:

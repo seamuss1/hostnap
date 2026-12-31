@@ -105,7 +105,15 @@ $ hostnap claim renew c-979332330e54a0a0e0d83b34 3h
 The claim lasts for 3 hours.
 $ hostnap claim release c-979332330e54a0a0e0d83b34
 card0 has been given back.
+The demand for the host was withdrawn.
+Guest 4201 starts again when its card is free.
 ```
+
+Each line is about one piece the claim held: the demand for the host, a guest that gave up a card,
+and the guest that the claim started. For a guest it says what hostnap does next, which the
+controller carries out on its following looks. A piece that hostnap cannot confirm says so, and the
+command then exits with a non-zero code: what is not confirmed is not given back. If hostnap gives
+no answer for 30 seconds, the command says so and exits with a non-zero code as well.
 
 ## More options
 
@@ -121,6 +129,10 @@ card0 has been given back.
 
 - A claim lasts from 1 minute to 24 hours. If a program dies and never gives its card back, that costs
   the rest of the time and no more.
+- When the host is off, hostnap looks before it wakes. If another owner holds one of the cards until
+  past this claim's wait, the claim is refused at once: the queue cannot serve it inside its wait, so
+  no power is spent on the wake. Give a longer `--give-up-after`, or ask again when `claim list` shows
+  the cards free.
 - If a guest has the card that is neither `reclaimable` nor started by a claim, the claim fails at once
   and names this guest.
 - A guest with the tag `keep-awake`, with a console open, or with a connection through a

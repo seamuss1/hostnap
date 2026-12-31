@@ -19,6 +19,7 @@ hostnap lends cards; it cannot see or stop what runs inside a guest.
 """
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -104,11 +105,36 @@ class ClaimRequest:
 @dataclass(frozen=True)
 class ClaimStatus:
     """A claim as it is now. ``left_s`` is the time to ``claim.expires`` by hostnap's own clock, for
-    callers that measure time themselves."""
+    callers that measure time themselves. ``given`` comes with a release and says, for each piece
+    the claim held, what became of it."""
     claim: Claim
     note: str                       # what it waits for, or why it ended
     left_s: float
     granted_at: float | None        # only while it is granted
+    given: tuple[Effect, ...] = ()
+
+
+@dataclass(frozen=True)
+class Effect:
+    """One piece a claim held, and what became of it when the claim ended. ``effect`` is 'demand'
+    or 'guest:' and the vmid. ``state`` is what the store says: 'withdrawn' or 'ended' for the
+    demand. For a guest it is what the engine owes it from now on, not what has happened: 'starts
+    again' for one that gave up a card, once that card is free; 'stops when idle' or 'keeps running'
+    for the guest the claim started; 'untouched' for a guest it never started. 'unconfirmed' means
+    the store cannot say, and then nobody may treat the piece as given back."""
+    effect: str
+    state: str
+
+
+@dataclass(frozen=True)
+class Pieces:
+    """What a claim held, read from it before it ends: the demand that asked for the host, the
+    guests that gave up a card, and whether the claim's own guest was started. ``guest`` is the
+    guest the claim named, when it named one."""
+    demand: str = ''
+    stopped: tuple[int, ...] = ()
+    started: bool = False
+    guest: int | None = None
 
 
 @dataclass(frozen=True)
@@ -147,7 +173,9 @@ def acquire(tx: Tx, request: ClaimRequest, host: HostConfig) -> ClaimStatus:
                 raise Refused('This request id was already used for a different claim.',
                               'Use a new one for each claim.')
             return _status(tx, known)
-    if not request.wake:
+    if request.wake:
+        _refuse_before_waking(tx, owner, gpus, wait_s)
+    else:
         _check_on(tx)
     claim_id = new_id('c')
     # Also without a wake: the engine looks at the demands in the transaction in which it decides to
@@ -206,6 +234,51 @@ def release(tx: Tx, claim_id: str) -> ClaimStatus:
     return find(tx, claim_id)
 
 
+def pieces(tx: Tx, claim_id: str) -> Pieces:
+    """What a claim holds, as the store says before it ends. Empty when the record is gone: the
+    engine has seen to every piece already. Read before the release, because the record of a
+    claim that holds nothing goes with its end."""
+    if not tx.get(_WORK + claim_id):
+        return Pieces()
+    row = _row(tx, claim_id)
+    work = _load_work(tx, claim_id)
+    guest = None if row['guest'] is None else int(row['guest'])
+    return Pieces(work.demand, work.stopped, work.started, guest)
+
+
+def given_back(tx: Tx, before: Pieces, host: HostConfig) -> tuple[Effect, ...]:
+    """What became of each piece a claim held, as the store says it now. ``before`` is read from
+    the claim before it ends. The demand is withdrawn with the end, and the guests are owed to the
+    engine, which sees to them on its next tick. A piece the store cannot speak of is
+    'unconfirmed'."""
+    found: list[Effect] = []
+    if before.demand:
+        found.append(_demand_effect(tx, before.demand))
+    for vmid in before.stopped:
+        found.append(Effect(f'guest:{vmid}', 'starts again'))
+    if before.guest is not None:
+        config = host.guest(before.guest)
+        if before.started:
+            state = ('stops when idle' if config is not None and config.role is Role.ON_DEMAND
+                     else 'keeps running')
+        else:
+            state = 'untouched'
+        found.append(Effect(f'guest:{before.guest}', state))
+    return tuple(found)
+
+
+def _demand_effect(tx: Tx, demand_id: str) -> Effect:
+    try:
+        demand = holds.find_demand(tx, demand_id)
+    except Refused:
+        return Effect('demand', 'unconfirmed')
+    if demand.state == 'withdrawn':
+        return Effect('demand', 'withdrawn')
+    if demand.state == 'expired' or demand.demand.expires <= tx.now:
+        return Effect('demand', 'ended')
+    return Effect('demand', 'unconfirmed')
+
+
 def blockers(tx: Tx) -> list[Blocker]:
     """Every live claim keeps the host on, also one that still waits."""
     found = []
@@ -243,6 +316,29 @@ def _check_on(tx: Tx) -> None:
     if tx.operation().phase in (Phase.UNKNOWN, Phase.POWERING_OFF, Phase.ASLEEP) and not holds.waiting(tx):
         raise Refused('The host is not on, and this claim was not to wake it.',
                       'Ask again without that restriction, or run "hostnap wake" first.')
+
+
+def _refuse_before_waking(tx: Tx, owner: str, gpus: tuple[str, ...], wait_s: float) -> None:
+    """The host is off, so this claim would spend power on a wake. When a granted claim of another
+    owner holds one of the cards past this claim's wait, the queue cannot serve this claim inside
+    its wait: refuse before the demand is made, so that no power is spent."""
+    if tx.operation().phase not in (Phase.ASLEEP, Phase.POWERING_OFF):
+        return
+    for row in _live_rows(tx):
+        if row['state'] != 'granted' or row['owner'] == owner:
+            continue
+        shared = [name for name in gpus if name in _gpus(row)]
+        if shared and row['expires'] > tx.now + wait_s:
+            raise Refused(f'The host is off, and {row["owner"]} has {_and(shared)} for another '
+                          f'{_minutes(row["expires"] - tx.now)}. This claim may wait for '
+                          f'{_minutes(wait_s)}.',
+                          'Ask again with a longer wait, or when "hostnap claim list" shows the '
+                          'cards free.')
+
+
+def _minutes(seconds: float) -> str:
+    whole = math.ceil(seconds / 60)
+    return '1 minute' if whole == 1 else f'{whole} minutes'
 
 
 # -- rows --

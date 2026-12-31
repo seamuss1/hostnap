@@ -64,6 +64,8 @@ VERDICT_S = 15.0            # how long the first answer to "sleep" is waited for
 VERDICT_LOOK_S = 0.5
 PATIENCE_S = 120.0          # a daemon that is restarted meanwhile gets this long to come back
 CLAIM_TRIES = 3             # after a lost answer; the request id makes a repetition safe
+RELEASE_PATIENCE_S = 30.0   # how long a release whose answer was lost is asked for again
+RELEASE_ASK_S = 2.0         # between two asks for a release that was lost
 BUNDLE_EVENTS = 500
 WIDEST = 100                # longer lines are hard to read
 
@@ -581,8 +583,39 @@ def claim_renew(session: Session) -> Answer:
 
 
 def claim_release(session: Session) -> Answer:
-    found = session.client.release(session.options.id)
-    return Answer(f'{" and ".join(found.claim.gpus)} has been given back.', to_json(found))
+    """Give a claim back and say, piece by piece, what was given back. A lost answer is asked for
+    again, as "claim run" does; a piece that hostnap cannot confirm is not called given back."""
+    client, claim_id = session.client, session.options.id
+    ends_at = session.outside.monotonic() + RELEASE_PATIENCE_S
+    while True:
+        try:
+            found = client.release(claim_id)
+            break
+        except Unavailable as error:    # no answer; anything else is an answer, and is told as it is
+            if session.outside.monotonic() >= ends_at:
+                raise Unavailable(f'hostnap did not confirm that the claim was given back: {error}',
+                                  'The claim ends by itself. "hostnap claim list" shows what became of '
+                                  'it.', sent=error.sent, code=error.code) from None
+        session.outside.sleep(RELEASE_ASK_S)
+    text = f'{" and ".join(found.claim.gpus)} has been given back.'
+    said = [f'{_piece(one.effect)} {_GIVEN_WAS[one.state]}.' for one in found.given]
+    if said:
+        text = f'{text}\n' + '\n'.join(said)
+    if any(one.state == 'unconfirmed' for one in found.given):
+        return Answer(f'{text}\nWhat could not be confirmed is not given back; look with '
+                      '"hostnap claim list" and "hostnap why".', to_json(found), FAILED)
+    return Answer(text, to_json(found))
+
+
+_GIVEN_WAS = {'withdrawn': 'was withdrawn', 'ended': 'had already ended',
+              'starts again': 'starts again when its card is free',
+              'stops when idle': 'is shut down when it is idle and no other claim wants it',
+              'keeps running': 'keeps running', 'untouched': 'was not touched',
+              'unconfirmed': 'could not be confirmed'}
+
+
+def _piece(effect: str) -> str:
+    return 'The demand for the host' if effect == 'demand' else f'Guest {effect.partition(":")[2]}'
 
 
 def claim_list(session: Session) -> Answer:

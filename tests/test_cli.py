@@ -29,7 +29,7 @@ from unittest import mock
 
 from hostnap import cli, holds
 from hostnap.api import ApiLimits, ApiServer
-from hostnap.claims import ClaimRequest
+from hostnap.claims import ClaimRequest, ClaimStatus, Effect
 from hostnap.client import (
     Client,
     DrillStatus,
@@ -41,7 +41,7 @@ from hostnap.client import (
 from hostnap.config import ApiConfig
 from hostnap.doctor import Checkup, Finding, Level
 from hostnap.holds import DemandState
-from hostnap.model import Demand, HostnapError, Lease, Mode, Phase, Refused, Unavailable
+from hostnap.model import BadConfig, Claim, Demand, HostnapError, Lease, Mode, Phase, Refused, Unavailable
 from hostnap.ports import Finished
 from hostnap.sim import demo
 from hostnap.sim.controller import simulate
@@ -547,6 +547,48 @@ class Truth(Case):
         self.assertIn('it switches titan off', explained)
         self.assertIn('After 30 minutes without use', explained)
         self.assertTrue(done)
+
+    def test_claim_release_says_what_it_could_not_confirm(self) -> None:
+        """A piece hostnap cannot confirm is not called given back, and neither is a release whose
+        answer was lost for long enough."""
+        given = ClaimStatus(Claim('c-1', ('card0',), 'ada', 'render', 0, 0, NOW + 600, None, 'released'),
+                            '', 0.0, None, (Effect('demand', 'unconfirmed'),))
+        ran = ask(FakeClient(release=[given]), 'claim', 'release', 'c-1')
+        self.assertEqual(ran.code, 1)
+        self.assertIn('card0 has been given back.', ran.out)
+        self.assertIn('The demand for the host could not be confirmed.', ran.out)
+        shown = ask(FakeClient(release=[given]), 'claim', 'release', 'c-1', '--json')
+        self.assertEqual((shown.code, shown.json['given'][0]['state']), (1, 'unconfirmed'))
+
+        silent = ask(FakeClient(NotReachable('Silent.', code='timeout')), 'claim', 'release', 'c-1')
+        self.assertEqual(silent.code, 1)
+        self.assertIn('hostnap did not confirm that the claim was given back: Silent.', silent.err)
+        self.assertEqual(silent.out, '')
+
+    def test_claim_release_tells_a_program_that_no_answer_came(self) -> None:
+        ran = ask(FakeClient(NotReachable('Silent.', code='timeout')), 'claim', 'release', 'c-1', '--json')
+        self.assertEqual(ran.code, 1)
+        self.assertEqual(ran.json['error']['code'], 'timeout')
+        self.assertIn('did not confirm', ran.json['error']['message'])
+
+    def test_claim_release_asks_again_only_when_no_answer_came(self) -> None:
+        """An answer that turns the release down is an answer: it is told at once, as it is."""
+        for error in (Refused('There is no claim with this id.'), BadConfig('The token file is empty.')):
+            with self.subTest(error=error):
+                client = FakeClient(error)
+                ran = ask(client, 'claim', 'release', 'c-1')
+                self.assertEqual(ran.code, 2)
+                self.assertIn(str(error), ran.err)
+                self.assertEqual(len(client.calls), 1)
+
+    def test_claim_release_says_what_hostnap_does_next_about_each_guest(self) -> None:
+        given = ClaimStatus(Claim('c-1', ('card0',), 'ada', 'render', 0, 0, NOW + 600, 4202, 'released'),
+                            '', 0.0, None, (Effect('guest:4201', 'starts again'),
+                                            Effect('guest:4202', 'stops when idle')))
+        ran = ask(FakeClient(release=[given]), 'claim', 'release', 'c-1')
+        self.assertEqual(ran.code, 0)
+        self.assertIn('Guest 4201 starts again when its card is free.', ran.out)
+        self.assertIn('Guest 4202 is shut down when it is idle and no other claim wants it.', ran.out)
 
 
 class Streams(Case):

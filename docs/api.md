@@ -610,7 +610,8 @@ is on anyway).
   },
   "note": "",
   "left_s": 3600,
-  "granted_at": null
+  "granted_at": null,
+  "given": []
 }
 ```
 
@@ -634,7 +635,8 @@ seconds. Ask again until `state` is `granted`. It can also become `failed` or `e
   },
   "note": "",
   "left_s": 6900.5,
-  "granted_at": 1772437287
+  "granted_at": 1772437287,
+  "given": []
 }
 ```
 
@@ -659,7 +661,8 @@ Right: `read`. All claims that are alive: first those that have their cards, the
       },
       "note": "",
       "left_s": 6900.5,
-      "granted_at": 1772437287
+      "granted_at": 1772437287,
+      "given": []
     }
   ]
 }
@@ -688,13 +691,19 @@ Right: `claim`. It lasts at least `ttl_s` from now.
   },
   "note": "",
   "left_s": 10800,
-  "granted_at": 1772437287
+  "granted_at": 1772437287,
+  "given": []
 }
 ```
 
 ### `DELETE /v1/claims/<id>`
 
-Right: `claim`. Gives the card back.
+Right: `claim`. Gives the card back. `given` has one entry for each piece the claim held. For the
+`demand` that asked for the host, `state` is `withdrawn` or `ended`. For a `guest:<vmid>` it says
+what hostnap does from now on: `starts again` for a guest that gave up a card, once that card is
+free; `stops when idle` or `keeps running` for the guest the claim started; `untouched` for a guest
+the claim named and did not start. `unconfirmed` means hostnap cannot say, and the piece is not to
+be treated as given back. In every other claim answer `given` is empty.
 
 ```json answer
 {
@@ -711,7 +720,13 @@ Right: `claim`. Gives the card back.
   },
   "note": "",
   "left_s": 0,
-  "granted_at": null
+  "granted_at": null,
+  "given": [
+    {
+      "effect": "demand",
+      "state": "withdrawn"
+    }
+  ]
 }
 ```
 

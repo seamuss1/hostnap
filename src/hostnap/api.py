@@ -876,8 +876,10 @@ class Api:
     def _release_claim(self, request: Request) -> Reply:
         request.fields.end()
         with self._change(request.caller) as tx, _missing_is_404():
+            before = claims.pieces(tx, request.names[0])
             status = claims.release(tx, request.names[0])
-        return self._tell(request, status)
+            given = claims.given_back(tx, before, self._app.config.host)
+        return self._tell(request, replace(status, given=given))
 
     # -- backups --
 

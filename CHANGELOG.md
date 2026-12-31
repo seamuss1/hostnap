@@ -28,6 +28,9 @@ The first version.
   that it does not hold the window to its lease.
 - A backup run that its window gave up is asked to stop again for as long as it is seen running.
 - Claims for graphics cards that end by themselves.
+- A claim that the queue cannot serve inside its wait is refused before the wake, so that no power is
+  spent on it. `hostnap claim release` says what became of each piece it gave back, and exits with a
+  non-zero code when one is unconfirmed.
 - Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that
   sleeping now would lose something. A check can belong to one guest.
 - Your own programs at fixed moments: a hook runs before the drain, before a guest is stopped or

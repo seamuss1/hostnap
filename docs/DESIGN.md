@@ -290,7 +290,8 @@ environment, and never appear in arguments, logs, events or errors.
   `granted`. The caller gets an id at once and polls, or waits. `op_id` makes a retry safe.
   A lost caller costs at most the TTL. Priority orders the queue; it never evicts a holder. A
   waiting claim reserves all its cards against those behind it, or one that needs two could wait for
-  ever. Until it is granted it ends after `wait_s` (1 h).
+  ever. Until it is granted it ends after `wait_s` (1 h). The answer to a release says what became
+  of each piece the claim held, and `hostnap claim release` exits non-zero when one is unconfirmed.
 - A wake front whose guest needs a card that another guest holds can claim it, when its `claim` sets
   a time. One claim per demand, in the name of the front. The claim stops the holder and starts the
   guest, and the front asks for nothing while the claim works. A claim that has not got its cards
@@ -302,7 +303,9 @@ environment, and never appear in arguments, logs, events or errors.
   the first failure and one at the end. No guest is ever forced, and none is shut down in observe mode. A
   card held by a guest that is not tagged as reclaimable fails the claim at once and names the guest.
 - If the host goes off while a claim waits, it is woken again, as an automatic wake: cooldown and
-  budget apply. A granted claim is not prepared again after a reboot of the host; it keeps its end.
+  budget apply. Before the wake, a claim is refused when another owner's granted claim runs past
+  this claim's `wait_s`: the queue cannot serve it inside its wait, so no power is spent on it.
+  A granted claim is not prepared again after a reboot of the host; it keeps its end.
 - Ids of demands, leases and claims entitle to end them. Whoever has only the `read` right
   sees owner, reason and end, never the id of a lease or claim.
 - hostnap cannot police processes inside a guest. `hostnap claim run` wraps a command, renews

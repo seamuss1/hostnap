@@ -876,6 +876,19 @@ class ClaimsTest(ServerCase):
         with self.lab.store.read() as tx:
             self.assertEqual(tuple(tx.query('SELECT wake, ttl FROM claims')[0]), (0, 3600.0))
 
+    def test_a_claim_that_cannot_be_served_inside_its_wait_is_refused_before_the_wake(self) -> None:
+        """The host is off and another owner's granted claim runs past this claim's wait: the
+        answer is 409, and no demand was made that would spend power on a wake."""
+        alice = self.claim(owner='alice')
+        self.set_state(alice, 'granted')
+        self.lab.phase(Phase.ASLEEP)
+        heard = self.ask('POST', '/v1/claims',
+                         {**self.BODY, 'owner': 'bob', 'wait_s': 600, 'op_id': 'job-2'})
+        self.assertEqual(heard.status, 409)
+        self.assertIn('alice has card0', heard.json['error']['message'])
+        self.assertEqual(self.count('claims'), 1)
+        self.assertEqual(self.count('demands'), 1)
+
     def test_an_answer_comes_as_soon_as_the_state_changes(self) -> None:
         claim_id = self.claim()
         thread, heard = self.wait_in_background(claim_id)
@@ -1350,7 +1363,7 @@ class LookingTest(ServerCase):
             'guests': {'vmid', 'name', 'role', 'status'},
             'idle_guests': {'vmid', 'name', 'rate', 'idle_s', 'window_s', 'state', 'why'},
             'demands': {'id', 'source', 'reason', 'created', 'expires'},
-            'claims': {'claim', 'note', 'left_s', 'granted_at'},
+            'claims': {'claim', 'note', 'left_s', 'granted_at', 'given'},
             'fronts': {
                 'name',
                 'kind',

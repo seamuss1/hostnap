@@ -396,6 +396,89 @@ class Requests(ClaimsCase):
         with self.refused('still waits'):
             self.do(claims.renew, self.acquire().claim.id, 3600)
 
+    def test_a_claim_refused_for_another_owner_wakes_nothing(self) -> None:
+        """The host is off and another owner's claim holds the cards past this claim's wait: the
+        refusal comes before the demand, so no power is spent on a wake that serves nothing."""
+        alice = self.acquire('card1')
+        self.run_until(alice, 'granted')
+        self.set_phase(Phase.ASLEEP)
+        with self.refused('alice has card1 for another 120 minutes. This claim may wait for 10 minutes.'):
+            self.acquire('card1', owner='bob', wait_s=600)
+        with self.process.store.read() as tx:
+            self.assertEqual(holds.waiting(tx), ())
+            self.assertEqual([one.claim.id for one in claims.live(tx)], [alice.claim.id])
+
+    def test_another_owners_lease_that_ends_first_is_no_cover(self) -> None:
+        """A claim of another owner that ends inside this claim's wait is no reason to refuse: the
+        queue serves this claim in time, and the demand is made. One that outlasts the wait is."""
+        alice = self.acquire('card1', ttl_s=600)
+        self.run_until(alice, 'granted')
+        self.set_phase(Phase.ASLEEP)
+        bob = self.acquire('card1', owner='bob', wait_s=3600)
+        self.assertEqual(self.state(bob), 'queued')
+        with self.process.store.read() as tx:
+            self.assertTrue(holds.waiting(tx))
+        self.release(bob)
+        self.do(claims.renew, alice.claim.id, 7200)
+        with self.refused('alice has card1'):
+            self.acquire('card1', owner='bob', wait_s=300)
+        with self.process.store.read() as tx:
+            self.assertEqual(holds.waiting(tx), ())
+
+    def test_a_release_reports_each_piece_given_back(self) -> None:
+        claim = self.acquire(guest=DESKTOP)
+        with self.process.store.read() as tx:
+            work = claims._load_work(tx, claim.claim.id)
+        self.do(claims._save_work, claim.claim.id, replace(work, stopped=(MEDIA,)))
+        before = self.do(claims.pieces, claim.claim.id)
+        self.release(claim)
+        with self.process.store.read() as tx:
+            given = claims.given_back(tx, before, CONFIG.host)
+        self.assertEqual(given, (claims.Effect('demand', 'withdrawn'),
+                                 claims.Effect(f'guest:{MEDIA}', 'starts again'),
+                                 claims.Effect(f'guest:{DESKTOP}', 'untouched')))
+        again = self.release(claim)
+        self.assertEqual(again.claim.state, 'released')
+        with self.process.store.read() as tx:
+            again_given = claims.given_back(tx, claims.pieces(tx, claim.claim.id), CONFIG.host)
+        self.assertEqual(again_given, given)
+
+    def test_a_plain_claim_released_before_its_grant_reports_its_demand(self) -> None:
+        """A claim that ends before its grant gives back the demand that asked for the host. Its
+        record goes with the end, so the pieces are read before the release."""
+        claim = self.acquire('card0')
+        before = self.do(claims.pieces, claim.claim.id)
+        self.assertTrue(before.demand)
+        self.release(claim)
+        with self.process.store.read() as tx:
+            self.assertFalse(claims.pieces(tx, claim.claim.id).demand)
+            self.assertEqual(claims.given_back(tx, before, CONFIG.host),
+                             (claims.Effect('demand', 'withdrawn'),))
+
+    def test_a_granted_claim_release_says_what_it_will_ask_of_its_guest(self) -> None:
+        """The demand of a granted claim ended when the host woke; the release does not speak of it
+        again. It says what hostnap will ask of the guest the claim started."""
+        claim = self.acquire('card0', guest=DESKTOP, ttl_s=600)
+        self.run_until(claim, 'granted')
+        before = self.do(claims.pieces, claim.claim.id)
+        self.assertEqual(before.demand, '')
+        self.release(claim)
+        with self.process.store.read() as tx:
+            given = claims.given_back(tx, before, CONFIG.host)
+        self.assertNotIn(claims.Effect('demand', 'withdrawn'), given)
+        self.assertIn(claims.Effect(f'guest:{DESKTOP}', 'stops when idle'), given)
+
+    def test_a_release_mid_preparation_undoes_a_saved_start_intent(self) -> None:
+        """The engine saves what it is about to do and reads the claim again before it does it: a
+        claim given back meanwhile is not prepared any further, and its guest is never started."""
+        claim = self.acquire(guest=DESKTOP)
+        self.assertEqual(self.state(claim), 'preparing')
+        job = claims._Job(claim.claim, claim.note, claims._Work())
+        self.assertTrue(self.process.part._save_intent(job, claims._Work(started=True)))
+        self.release(claim)
+        self.assertFalse(self.process.part._save_intent(job, claims._Work(started=True)))
+        self.assertEqual(self.asked('start'), [])
+
 
 class WhileTheHostIsOff(ClaimsCase):
     awake = False

@@ -538,6 +538,23 @@ class Opening(unittest.TestCase):
         self.assertEqual([event.cause for event in night.events('window-opened', 'window-abandoned')],
                          ['window-opened', 'window-abandoned', 'window-opened'])
 
+    def test_the_window_of_the_next_day_starts_nothing_beside_an_unfinished_run(self):
+        """Both windows are open. The second waits for the run of the first, and then has its turn."""
+        night = Night(self, ONE['photos'].replace('30m', '30h'), pace_s=300.0,
+                      prepare=photos(duration_s=25 * HOUR))
+        night.run_until_is('photos', State.RUNNING)
+        first = night.window()
+        self.assertEqual(first.result, '')
+        night.run_until(lambda: night.window().id != first.id, 25 * HOUR)
+        night.run(30 * MINUTE)
+        self.assertEqual([one.result for one in night.process.part.history()], ['', ''])
+        self.assertIs(night.attempt('photos').state, State.WAITING)
+        self.assertIn('earlier run', night.attempt('photos').note)
+        self.assertEqual(night.starts('save-photos'), 1)
+        night.run_until_is('photos', State.RUNNING)
+        self.assertEqual(night.process.part.history()[1].result, 'ok')
+        self.assertEqual(night.starts('save-photos'), 2)
+
     def test_a_host_that_cannot_be_woken_ends_the_window_at_the_start_deadline(self):
         night = Night(self, prepare=lambda world: setattr(world.host, 'hangs_in_post', True))
         night.run_until(lambda: night.process.part.history() != [])
@@ -604,6 +621,29 @@ class NeverTwice(unittest.TestCase):
         intent = night.attempt('guests').intent_at
         night.run_until_is('guests', State.FAILED)
         self.assertGreater(night.attempt('guests').ended_at - intent, 60)
+
+    def test_absence_has_to_last_a_minute_without_a_break(self):
+        """A silence in between says nothing about the run, so the minute begins anew. A clock that is
+        set back does not shorten it either."""
+        for back_s in (0.0, 30.0):
+            with self.subTest(back_s=back_s), mock.patch.object(
+                    backup.RemoteHost, '_start', side_effect=Unavailable('The connection broke.')):
+                night = Night(self, ONE['photos'])
+                night.run_until(lambda night=night: night.process.part.history()
+                                and night.attempt('photos').seen == 'absent')
+                night.run(40)
+                nas = night.world.machines[NAS]
+                nas.reachable = False
+                night.run_until(lambda night=night: night.attempt('photos').seen == 'silent', MINUTE)
+                nas.reachable = True
+                night.run_until(lambda night=night: night.attempt('photos').seen == 'absent', 2 * MINUTE)
+                again = night.world.now
+                night.run(10)
+                night.simulation.clock.jump(-back_s)
+                night.run(40)
+                self.assertIs(night.attempt('photos').state, State.STARTING)
+                night.run_until_is('photos', State.FAILED)
+                self.assertGreaterEqual(night.world.now - again, 55)
 
     def test_a_request_that_certainly_never_left_is_made_again(self):
         for job, window in ONE.items():
@@ -1543,6 +1583,60 @@ class IsolationAndBounds(unittest.TestCase):
         work_s = 25 * MINUTE
         self.assertLess(night.world.now, OPENS + work_s + 30 * MINUTE)
 
+    def test_what_concerns_the_whole_window_stops_every_job_and_a_silent_target_only_its_own(self):
+        night = Night(self, WINDOW + VAULT + PHOTOS + GUEST)
+        night.run_until(lambda: night.process.part.history() != [])
+        night.world.machines['vault'].reachable = False
+        with mock.patch.object(Store, 'durable', new=False):
+            night.run(15 * MINUTE)
+            self.assertIs(night.process.phase, Phase.AWAKE)
+            self.assertEqual({one.state for one in night.window().attempts}, {State.WAITING})
+            self.assertEqual(night.world.entries('run.start', actor=Actor.CONTROLLER), [])
+        night.run(3 * MINUTE)
+        self.assertEqual([night.attempt(job).state for job in ('vault', 'photos')],
+                         [State.WAITING, State.RUNNING], night.describe())
+
+    def test_a_guest_that_is_off_costs_its_job_only_after_the_whole_quarter_of_an_hour(self):
+        night = Night(self, ONE['photos'], prepare=lambda world: setattr(world.guests[4101], 'onboot', False))
+        night.run_until(lambda: night.process.part.history()
+                        and 'not running' in night.attempt('photos').note)
+        since = night.world.now
+        night.run(14 * MINUTE)
+        self.assertIs(night.attempt('photos').state, State.WAITING)
+        night.run_until_is('photos', State.FAILED)
+        self.assertEqual(night.attempt('photos').outcome, 'target_stopped')
+        self.assertGreaterEqual(night.world.now - since, 15 * MINUTE)
+        self.assertLess(night.world.now, OPENS + night.attempt('photos').plan.start_deadline_s)
+
+    def test_a_guest_that_was_seen_running_has_its_quarter_of_an_hour_again(self):
+        night = Night(self, ONE['photos'], prepare=lambda world: setattr(world.guests[4101], 'onboot', False))
+        guest, nas = night.world.guests[4101], night.world.machines[NAS]
+        nas.reachable = False       # so that the job does not begin in the short time in which it runs
+        night.run_until(lambda: night.process.part.history()
+                        and 'not running' in night.attempt('photos').note)
+        night.run(10 * MINUTE)
+        night.world.start_guest(guest, Caller())
+        night.run_until(lambda: 'not running' not in night.attempt('photos').note, 5 * MINUTE)
+        night.world.stop_guest(guest, Caller())
+        since = night.world.now
+        night.run(13 * MINUTE)
+        self.assertIs(night.attempt('photos').state, State.WAITING, night.describe())
+        night.run_until_is('photos', State.FAILED)
+        self.assertGreaterEqual(night.world.now - since, 15 * MINUTE)
+
+    def test_a_guest_that_runs_but_gives_no_answer_costs_its_job_at_a_limit_of_its_own(self):
+        """It is not called stopped, and it does not hold the window for ever."""
+        night = Night(self, WINDOW + PHOTOS + GUEST,
+                      prepare=lambda world: setattr(world.machines[NAS], 'reachable', False))
+        night.run_until(lambda: night.process.part.history() and night.process.phase is Phase.AWAKE)
+        since = night.world.now
+        night.run(9 * MINUTE)
+        self.assertIs(night.attempt('photos').state, State.WAITING)
+        night.run_until_closed()
+        self.assertTrue(night.world.guests[4101].running)
+        self.assertEqual(night.outcomes(), {'photos': ('failed', 'not_started'), 'guests': ('ok', 'ok')})
+        self.assertLess(night.attempt('photos').ended_at - since, 20 * MINUTE)
+
     def test_a_job_in_a_guest_that_stays_off_fails_after_a_quarter_of_an_hour(self):
         night = Night(self, WINDOW + PHOTOS + GUEST, prepare=lambda world: setattr(
             world.guests[4101], 'onboot', False))
@@ -1755,6 +1849,43 @@ class ByHand(unittest.TestCase):
         night.run(2 * HOUR)
         self.assertEqual({window.local_date for window in night.process.part.history()},
                          {'2026-03-02', '2026-03-02+1'})
+
+    def test_a_repeated_request_changes_nothing_about_the_open_window(self):
+        """Also not after a restart of the controller, and not with another configuration."""
+        night = Night(self, WINDOW + PHOTOS + DATABASE)
+        night.run(MINUTE)
+        window_id = night.process.part.run_now('nightly')
+        night.run_until_is('photos', State.RUNNING)
+        before = [(one.id, one.plan) for one in night.window().attempts]
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                if restart:
+                    night.config = config(WINDOW + PHOTOS.replace('30m', '20m') + VAULT)
+                    night.down(2 * MINUTE)
+                    night.run(MINUTE)
+                with self.assertRaisesRegex(Refused, 'open already'):
+                    night.process.part.run_now('nightly')
+                self.assertEqual([one.id for one in night.process.part.history()], [window_id])
+                self.assertEqual([(one.id, one.plan) for one in night.window().attempts], before)
+        night.run_until(lambda: night.events('window-closed'), 25 * MINUTE)
+        self.assertEqual(night.outcomes(), {'photos': ('ok', 'ok'), 'database': ('ok', 'ok')})
+        self.assertEqual([night.starts(name) for name in ('save-photos', 'nas:save-database', 'save-vault')],
+                         [1, 1, 0])
+
+    def test_a_request_after_a_reboot_of_the_controller_waits_for_the_scheduled_window(self):
+        night = Night(self, WINDOW + PHOTOS + DATABASE)
+        night.run_until_is('photos', State.RUNNING)
+        scheduled = night.window()
+        night.down(2 * MINUTE)
+        night.run(MINUTE)
+        with self.assertRaisesRegex(Refused, 'open already'):
+            night.process.part.run_now('nightly', ['database'])
+        self.assertEqual(night.starts('nas:save-database'), 0)
+        night.run_until_closed()
+        self.assertEqual((night.window().id, night.window().result), (scheduled.id, 'ok'))
+        self.assertEqual(night.starts('nas:save-database'), 1)
+        night.repeats_allowed = True
+        self.assertNotEqual(night.process.part.run_now('nightly', ['database']), scheduled.id)
 
     def test_what_is_not_possible(self):
         night = Night(self, WINDOW + PHOTOS)

@@ -119,6 +119,24 @@ class Hygiene(unittest.TestCase):
         self.assertIn('X-Forwarded-Proto: https', sent)
         self.assertNotIn('Proto: http\r\n', sent)
 
+    def test_a_trusted_proxy_may_not_name_the_same_login_twice(self) -> None:
+        rules = HeaderRules(trusted=(ip_network('192.0.2.7/32'),))
+        twice = request('GET /', 'Remote-User: ada', 'Remote-User: ada')
+        with self.assertRaises(BadRequest) as refusal:
+            request_for_service(twice, '192.0.2.7', rules)
+        self.assertEqual(refusal.exception.status, 400)
+        passed = request_for_service(twice, '192.0.2.8', HeaderRules()).decode()
+        self.assertNotIn('ada', passed)
+        self.assertIn('GET / HTTP/1.1', passed)
+
+    def test_a_blank_login_header_from_a_trusted_proxy_is_refused(self) -> None:
+        rules = HeaderRules(trusted=(ip_network('192.0.2.7/32'),))
+        blank = request('GET /', 'Remote-User:', 'Remote-Email: ada@example')
+        with self.assertRaises(BadRequest) as refusal:
+            request_for_service(blank, '192.0.2.7', rules)
+        self.assertEqual(refusal.exception.status, 400)
+        self.assertNotIn('ada@example', request_for_service(blank, '192.0.2.8', HeaderRules()).decode())
+
     def test_headers_for_one_hop_stay_here(self) -> None:
         sent = self.sent('Connection: keep-alive, X-Private', 'X-Private: 1', 'Keep-Alive: 5', 'TE: trailers',
                          'Upgrade: h2c', 'HTTP2-Settings: AAA', 'Proxy-Authorization: Basic eA==')

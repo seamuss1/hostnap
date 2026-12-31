@@ -97,8 +97,22 @@ ready_path = "/health"
 on exactly once. Use it for programs. The usual `mode = "page"` is for people. Your program must be
 patient enough itself.
 
+A held program that asks for an event stream, with `Accept: text/event-stream` or a JSON body that
+says `"stream": true`, gets its answer head at once: a 200 of type `text/event-stream`. While the
+host wakes, the front writes a comment into the stream every 15 seconds, so an idle connection is
+not cut and one stream goes on. When the service is up, the request is sent on once and the
+service's own stream is copied into it. A wake that fails, or a service that dies mid-stream, ends
+it with one error event, `data: {"error": {"message": ...}}`, and never with a second status line.
+
 `ready_path` is what hostnap asks to see whether the service is up. Choose something that costs the
 service little.
+
+The front also answers two addresses of its own. `GET /.hostnap/status` says in JSON how the
+service is doing, and never wakes anything: `state` and `text` tell what is going on, `elapsed_s`
+how long the wait has gone on, and `over` is `true` when waiting will not help any more.
+`POST /.hostnap/wake` asks for a wake and answers 202 with the same JSON plus `joined`: `false`
+when this call started the wake, `true` when one was already under way. Only the page of the front
+itself, or a program that sends the header `X-Hostnap: wake`, may ask for a wake.
 
 ### With a reverse proxy
 
@@ -125,6 +139,9 @@ strip_headers = ["X-Team-*"]
 
 `strip_headers` names further headers that your service takes for a login. The usual ones are removed
 anyway. Name only your proxy in `trusted_proxies`: whoever is in there can be anybody.
+
+A trusted proxy has to send each login header once and with a value. A request that names a login
+twice, or leaves it blank, is refused with a 400 and wakes nothing.
 
 ## Remote desktop, SSH and others
 

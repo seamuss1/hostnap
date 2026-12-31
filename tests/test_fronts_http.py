@@ -10,6 +10,7 @@ import threading
 import unittest
 from contextlib import suppress
 from dataclasses import replace
+from ipaddress import ip_network
 from typing import Any
 from unittest import mock
 
@@ -21,6 +22,18 @@ from tests.test_fronts_support import QUICK, FakeService, FrontCase, read_all, r
 
 PAGE = ('User-Agent: Mozilla/5.0 (X11)', 'Accept: text/html,*/*;q=0.8')
 RUN = (('POST', '/run'),)
+
+
+def read_marked(sock: socket.socket, mark: bytes, timeout_s: float = 5.0) -> bytes:
+    """Reads until ``mark`` has arrived: for answers that come in pieces."""
+    sock.settimeout(timeout_s)
+    data = b''
+    while mark not in data:
+        more = sock.recv(65536)
+        if not more:
+            break
+        data += more
+    return data
 
 
 class HttpCase(FrontCase):
@@ -174,6 +187,21 @@ class ThePage(HttpCase):
         self.assertNotIn('http-equiv', body)
         self.assertEqual(re.findall(r'if \((.*)\) \{ location\.reload', body),
                          ["now.state === 'ready' && !reloadedLately()", "button === 'open'"])
+
+    def test_the_wake_route_says_whether_it_joined(self) -> None:
+        self.front(self.http(self.service()))
+        first = json.loads(self.ask('POST /.hostnap/wake', 'X-Hostnap: wake')[2])
+        second = json.loads(self.ask('POST /.hostnap/wake', 'X-Hostnap: wake')[2])
+        self.assertEqual((first['state'], first['joined']), ('waking', False))
+        self.assertEqual((second['state'], second['joined']), ('waking', True))
+        self.assertEqual(len(self.demands()), 1)
+
+    def test_the_status_json_says_when_waiting_is_no_use(self) -> None:
+        self.front(self.http(self.service()))
+        self.assertTrue(self.status()['over'])          # asleep: the page offers the wake button
+        self.ask('POST /.hostnap/wake', 'X-Hostnap: wake')
+        found = self.status()
+        self.assertEqual((found['state'], found['over']), ('waking', False))
 
 
 class WhileTheServiceIsUp(HttpCase):
@@ -709,6 +737,162 @@ class HeldRequests(HttpCase):
         service.up()
         self.assertEqual({self.parts(read_all(sock))[0] for sock in socks}, {200})
         self.assertEqual(len(service.received), 50)
+
+
+class HeldStreams(HttpCase):
+    def test_a_streaming_held_request_gets_heartbeats_then_the_answer(self) -> None:
+        def streaming(sock: socket.socket, service: FakeService) -> None:
+            request = read_request(sock)
+            if b'User-Agent: hostnap\r\n' not in request:
+                service.received.append(request)
+            sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n'
+                         b'\r\ndata: one\n\ndata: two\n\n')
+
+        self.limits = replace(QUICK, heartbeat_s=0.05)
+        service = self.service(streaming)
+        self.front(self.http(service, mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Accept: text/event-stream', 'Content-Length: 2', body=b'hi')
+        got = read_marked(sock, b'\r\n\r\n')
+        head, _, left = got.partition(b'\r\n\r\n')
+        self.assertTrue(head.startswith(b'HTTP/1.1 200 OK\r\n'))    # the head, while it sleeps
+        self.assertIn(b'Content-Type: text/event-stream', head)
+        self.assertIn(b'Cache-Control: no-store', head)
+        self.assertIn(b'Connection: close', head)
+        beat = read_marked(sock, b'\n\n')
+        self.assertRegex(left + beat, rb'\A: titan is starting[^\n]*\n\n')
+        self.wake()
+        service.up()
+        seen = got + beat + read_all(sock)
+        self.assertIn(b'data: one\n\n', seen)                       # the service's stream, here too
+        self.assertIn(b'data: two\n\n', seen)
+        self.assertEqual(len(service.received), 1)
+        self.assertIn(b'Content-Length: 2\r\n', service.received[0])
+        self.assertTrue(service.received[0].endswith(b'hi'))
+        self.assert_nobody_left()
+
+    def chunked(self, *pieces: bytes) -> FakeService:
+        """A service that answers a stream in chunks, as most do for an HTTP/1.1 request."""
+        def answer(sock: socket.socket, service: FakeService) -> None:
+            request = read_request(sock)
+            if b'User-Agent: hostnap\r\n' in request:
+                sock.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+                return
+            service.received.append(request)
+            sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n'
+                         b'Transfer-Encoding: chunked\r\n\r\n')
+            for piece in pieces:
+                sock.sendall(piece)
+
+        return self.service(answer)
+
+    def test_a_chunked_answer_of_the_service_arrives_without_the_chunk_marks(self) -> None:
+        """The open stream has no chunks, so the marks between them would be read as events."""
+        service = self.chunked(b'b\r\ndata: one\n\n\r\n', b'b\r\ndata: ', b'two\n\n\r\n0\r\n\r\n')
+        self.front(self.http(service, mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Accept: text/event-stream', 'Content-Length: 2', body=b'hi')
+        read_marked(sock, b'\r\n\r\n')
+        self.wake()
+        service.up()
+        self.assertEqual(read_all(sock), b'data: one\n\ndata: two\n\n')
+        self.assert_nobody_left()
+
+    def test_a_chunked_answer_that_stops_before_its_end_is_said_in_the_stream(self) -> None:
+        service = self.chunked(b'b\r\ndata: one\n\n\r\n', b'b\r\ndata: ')
+        self.front(self.http(service, mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Accept: text/event-stream', 'Content-Length: 2', body=b'hi')
+        read_marked(sock, b'\r\n\r\n')
+        self.wake()
+        service.up()
+        seen = read_all(sock)
+        self.assertTrue(seen.startswith(b'data: one\n\n'))
+        self.assertIn(b'closed the stream in the middle', seen)
+        self.assert_nobody_left()
+
+    def test_a_doubled_login_header_of_a_trusted_proxy_is_refused_before_anything_wakes(self) -> None:
+        """Not after the wake, and not after the head of a stream has gone out."""
+        self.front(self.http(self.service(), mode='hold', wake_paths=RUN),
+                   rules=HeaderRules(trusted=(ip_network('127.0.0.0/8'),)))
+        for accept in ('text/event-stream', 'application/json'):
+            status, _, _ = self.ask('POST /run', f'Accept: {accept}', 'Remote-User: ada', 'Remote-User: eve',
+                                    'Content-Length: 2', body=b'hi')
+            self.assertEqual(status, 400)
+        self.assertEqual((self.demands(), self.nudges), ([], 0))
+
+    def test_a_plain_held_request_waits_in_silence(self) -> None:
+        self.limits = replace(QUICK, heartbeat_s=0.02)
+        service = self.service()
+        self.front(self.http(service, mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Content-Length: 2', body=b'hi')
+        until(self.waiting)
+        sock.settimeout(0.3)
+        with self.assertRaises(TimeoutError):
+            sock.recv(65536)          # nothing is said until the service answers
+        self.wake()
+        service.up()
+        self.assertEqual(self.parts(read_all(sock))[0], 200)
+
+    def test_a_failed_wake_ends_an_open_stream_with_an_error_event(self) -> None:
+        with self.store.tx() as tx:
+            state = holds.demand(tx, 'front:other', 'x', explicit=False)
+            holds.withdraw(tx, state.demand.id)
+        self.front(self.http(self.service(), mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Accept: text/event-stream', 'Content-Length: 2', body=b'hi')
+        seen = read_all(sock)
+        head, _, body = seen.partition(b'\r\n\r\n')
+        self.assertTrue(head.startswith(b'HTTP/1.1 200 OK\r\n'))
+        self.assertIn(b'Content-Type: text/event-stream', head)
+        self.assertEqual(seen.count(b'HTTP/1.1'), 1)          # no second status line
+        said = json.loads(body.removeprefix(b'data: ').removesuffix(b'\n\n'))
+        self.assertIn('held back', said['error']['message'])
+        self.assertEqual(self.fronts.status()[0].ignored, {'refused': 1})
+
+    def test_a_broken_service_answer_ends_an_open_stream_with_an_error_event(self) -> None:
+        relaid = threading.Event()
+
+        def answer(sock: socket.socket, service: FakeService) -> None:
+            request = read_request(sock)
+            if b'User-Agent: hostnap\r\n' in request:
+                sock.sendall(b'HTTP/1.1 200 OK\r\n\r\n')     # good enough to be ready
+                return
+            service.received.append(request)
+            if request.startswith(b'POST /bad'):
+                sock.sendall(b'HTTP/1.1 500 Broken\r\nContent-Length: 8\r\n\r\nERRORPAGE')
+                return
+            sock.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n'
+                         b'\r\ndata: one\n\n')
+            relaid.wait(5)          # until the front has copied the first event
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b'\1\0\0\0\0\0\0\0')
+
+        service = self.service(answer, up=True)
+        self.front(self.http(service, mode='hold', wake_paths=(*RUN, ('POST', '/bad'), ('POST', '/cut'))))
+        bad = self.send('POST /bad', 'Accept: text/event-stream')
+        good = self.send('POST /cut', 'Accept: text/event-stream')
+        until(lambda: self.fronts.status()[0].waiting == 2)
+        self.wake()
+        seen = read_all(bad)
+        self.assertEqual(seen.count(b'HTTP/1.1'), 1)          # the 500 is not passed on
+        self.assertIn(b'answered 500', seen)
+        self.assertNotIn(b'ERRORPAGE', seen)
+        first = read_marked(good, b'data: one\n\n')           # the first event was copied
+        relaid.set()
+        cut = first + read_all(good)
+        self.assertEqual(cut.count(b'HTTP/1.1'), 1)
+        self.assertIn(b'closed the stream in the middle', cut)
+        self.assert_nobody_left()
+
+    def test_a_client_that_leaves_during_the_heartbeats_is_forgotten(self) -> None:
+        self.limits = replace(QUICK, heartbeat_s=0.02)
+        service = self.service()
+        self.front(self.http(service, mode='hold', wake_paths=RUN))
+        sock = self.send('POST /run', 'Accept: text/event-stream', 'Content-Length: 2', body=b'hi')
+        read_marked(sock, b'\r\n\r\n')
+        read_marked(sock, b'\n\n')
+        sock.close()
+        self.assert_nobody_left()
+        self.wake()
+        service.up()
+        self.assertEqual(self.ask('GET /x')[0], 200)
+        self.assertEqual([one[:6] for one in service.received], [b'GET /x'])
 
 
 class Limits(HttpCase):

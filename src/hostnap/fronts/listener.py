@@ -13,7 +13,7 @@ import socket
 import threading
 import traceback
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from ipaddress import ip_address
@@ -368,9 +368,10 @@ class RelayListener(Listener):
         over = exchange.up.over or exchange.down.over
         return self._limits.half_close_s if over else self._limits.quiet_s
 
-    def _wait(self, visit: Visit, deadline: Deadline) -> None:
+    def _wait(self, visit: Visit, deadline: Deadline,
+              tick: Callable[[], None] | None = None) -> None:
         """Returns when the service answers; raises NotServed if it never will, or if the client
-        has left."""
+        has left. ``tick``, when given, runs at every look: a waiting stream says something then."""
         visit.waiting = True
         try:
             while not self.service.ready(0.0):
@@ -382,5 +383,7 @@ class RelayListener(Listener):
                     raise NotServed(f'{view.text} The time to wait for it is over.')
                 if left_within(visit.client, min(self._limits.look_s, deadline.left())):
                     raise NotServed('')
+                if tick is not None:
+                    tick()
         finally:
             visit.waiting = False

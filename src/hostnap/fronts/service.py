@@ -83,16 +83,17 @@ class Desk:
         self._refusal: Refused | None = None
         self._kept_at: float | None = None
 
-    def ask(self, reason: str, *, person: bool = False) -> None:
+    def ask(self, reason: str, *, person: bool = False) -> bool:
         """Raises Refused if the guards say no, StoreError if nothing could be saved. A burst of
         requests is one demand and gets one answer. ``person`` is for a button somebody pressed:
-        it is never held back."""
+        it is never held back. Returns whether this call started the wake: false when it joined
+        one under way, or when the burst merged it into one."""
         with self._lock:
             now = self._clock.monotonic()
             if not person and self._asked_at is not None and now - self._asked_at < self._limits.burst_s:
                 if self._refusal is not None:
                     raise Refused(str(self._refusal), self._refusal.hint)
-                return
+                return False
             self._refusal = None
             try:
                 with self._store.tx() as tx:
@@ -103,7 +104,9 @@ class Desk:
                 self._asked_at, self._refusal = now, refusal
                 raise
             self._asked_at = now
+            started = not state.joined
         self._nudge()
+        return started
 
     def keep(self) -> None:
         """For a client that still waits although the host is on: the demand, and with it the wish
@@ -162,13 +165,15 @@ class Service:
         self._waiting_since: float | None = None   # somebody asked, and it has not answered yet
         self._answered_at: float | None = None
 
-    def ask(self, reason: str, *, person: bool = False) -> None:
-        self._desk.ask(reason, person=person)
+    def ask(self, reason: str, *, person: bool = False) -> bool:
+        """Asks the desk, and returns whether this call started the wake."""
+        started = self._desk.ask(reason, person=person)
         now = self._clock.monotonic()
         with self._lock:
             if person or self._waiting_since is None or now - self._waiting_since > self._wait_s:
                 self._waiting_since = now
             self._view = None
+        return started
 
     def keep_asking(self) -> None:
         """Somebody is still waiting. If this cannot be saved, there is time to try again."""

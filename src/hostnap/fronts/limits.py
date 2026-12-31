@@ -28,6 +28,7 @@ class Limits:
     glance_s: float = 0.4           # how long a request waits for such a look before it is answered
     state_s: float = 1.0            # how old the state read from the store may be
     look_s: float = 1.0             # how often a waiting connection looks again
+    heartbeat_s: float = 15.0       # how long a waiting stream sits in silence
     burst_s: float = 10.0           # requests that come together make one demand
     proof_s: float = 30.0           # how long an answer of the service shows that it is up
 

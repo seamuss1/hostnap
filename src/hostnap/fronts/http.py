@@ -6,6 +6,7 @@ and the front can never disagree about where a request ends.
 """
 from __future__ import annotations
 
+import json
 import socket
 import threading
 from collections.abc import Iterator
@@ -27,10 +28,12 @@ from .message import (
     BadAnswer,
     BadRequest,
     Body,
+    EventStream,
     HeaderRules,
     Reply,
     Request,
     as_chunk,
+    check_login,
     parse_request,
     request_for_service,
 )
@@ -121,16 +124,22 @@ class HttpListener(RelayListener):
 
     def _wake_and_hold(self, visit: Visit, request: Request, more: bytes) -> Reply | None:
         """The whole request is read before anything is woken, and sent once when the service is
-        up. Nothing tells the client that it was received until the service says so itself."""
+        up. Nothing tells the client that it was received until the service says so itself. One
+        exception: a request that asked for an event stream is answered at once, and told while
+        it waits."""
         size = request.length if request.length is not None else self._http.max_body
         if size > self._http.max_body:
             raise BadRequest(413, _TOO_LARGE)
+        check_login(request, visit.peer, self._rules)    # before the wake, and before any answer
         with self._held.reserve(size) as reserved:
             if not reserved:
                 self._ignore('full', visit.peer)
                 return Reply(503, b'Too many requests are waiting for the service already.\n',
                              headers=[('Retry-After', '60')])
             body = self._read_body(visit.client, request, more)
+            if _wants_stream(request, body):
+                self._hold_stream(visit, request, body)
+                return None
             try:
                 self._ask(visit, request)
             except HostnapError as error:
@@ -147,11 +156,83 @@ class HttpListener(RelayListener):
                     return None
                 return self._explain(request, replace(self.service.view(), text=str(error)))
 
-    def _ask(self, visit: Visit, request: Request) -> None:
+    def _hold_stream(self, visit: Visit, request: Request, body: bytes) -> None:
+        """A held request that asked for an event stream: the answer head goes out at once, a
+        comment keeps the connection alive while the host wakes, and the service's stream is
+        relayed into the same connection. A failure is said in the stream itself, never as a
+        second status line."""
+        stream = EventStream(visit.client, self._limits.parting_s)
+        stream.start()
+        try:
+            self._ask(visit, request)
+        except HostnapError as error:
+            self._say_end(visit, stream, _sentence(error))
+            return
+        visit.in_use = True
+        deadline = Deadline(self._clock, self.relay.wait_s)
+        beat = self._clock.monotonic()
+
+        def tick() -> None:
+            nonlocal beat
+            now = self._clock.monotonic()
+            if now - beat >= self._limits.heartbeat_s:
+                beat = now
+                stream.comment(self.service.view().text)
+
+        try:
+            while True:
+                self._wait(visit, deadline, tick=tick)
+                if self._stream_on(visit, request, stream, body):
+                    return
+        except NotServed as error:
+            if str(error):
+                self._say_end(visit, stream, str(error))
+
+    def _say_end(self, visit: Visit, stream: EventStream, reason: str) -> None:
+        """One sentence that ends the stream: the error event, then a quiet close."""
+        stream.failure(reason)
+        end_softly(visit.client, self._clock, self._limits.parting_s)
+
+    def _stream_on(self, visit: Visit, request: Request, stream: EventStream, body: bytes) -> bool:
+        """Sends the held request once and copies the service's stream into the open one. Its
+        answer head is dropped: the stream has its own. False if the service did not take the
+        connection; then nothing was sent to it."""
+        with self._connected(visit) as service:
+            if service is None:
+                return False
+            self._note_use(visit)
+            visit.is_work = is_work(request)
+            exchange = Exchange(visit.client, service, self._clock, raw=False,
+                                patience=lambda: self._limits.answer_s)
+            head = request_for_service(request, visit.peer, self._rules, held=len(body))
+            exchange.up.put(head + body)
+            exchange.up.over = True
+            answer = _StreamAnswer()
+            exchange.down.convert = answer.take
+            try:
+                outcome = exchange.run()
+            except _StopRelay as stop:
+                self.service.doubt()
+                self._say_end(visit, stream, f'The service answered {stop.status} instead of a stream.')
+                return True
+            except BadAnswer as error:
+                self.service.doubt()
+                self._say_end(visit, stream, f'The service sent an unusable answer: {error}.')
+                return True
+            if outcome is Outcome.DONE and answer.ended:
+                end_softly(visit.client, self._clock, self._limits.parting_s)
+            elif outcome is not Outcome.CLIENT_GONE:
+                self.service.doubt()
+                what = ('did not answer in time' if outcome is Outcome.SILENT
+                        else 'closed the stream in the middle')
+                self._say_end(visit, stream, f'The service {what}.')
+            return True
+
+    def _ask(self, visit: Visit, request: Request) -> bool:
         # Never the address that was asked for: it may contain somebody's key.
         what = 'a page was opened' if request.method == 'GET' else f'a {request.method} request came'
         try:
-            self.service.ask(f'{what} from {visit.peer}')
+            return self.service.ask(f'{what} from {visit.peer}')
         except HostnapError as error:
             self._ignore('refused' if isinstance(error, Refused) else 'store', visit.peer)
             raise
@@ -283,10 +364,10 @@ class HttpListener(RelayListener):
             return Reply(403, b'Only the page of this front, or a program that sends the header '
                               b'"X-Hostnap: wake", may do this.\n')
         try:
-            self.service.ask(f'somebody at {visit.peer} pressed the wake button', person=True)
+            started = self.service.ask(f'somebody at {visit.peer} pressed the wake button', person=True)
         except HostnapError as error:
             return page.as_json(View(State.FAILED, _sentence(error)), self.name, 503)
-        return page.as_json(self._present(), self.name, 202)
+        return page.as_json(self._present(), self.name, 202, joined=not started)
 
     def _present(self) -> View:
         """The state for somebody who waits: this asks the service, but never wakes anything."""
@@ -313,6 +394,72 @@ class HttpListener(RelayListener):
 
 def _sentence(error: HostnapError) -> str:
     return str(error) if isinstance(error, Refused) else 'hostnap could not record the request. Try again.'
+
+
+def _wants_stream(request: Request, body: bytes) -> bool:
+    """The client asked for an event stream: by its Accept header, or by the body of a JSON
+    request that says "stream": true. A WebSocket upgrade is never one."""
+    if request.websocket:
+        return False
+    if 'text/event-stream' in request.get('accept').lower():
+        return True
+    try:
+        found = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(found, dict) and found.get('stream') is True
+
+
+class _StopRelay(Exception):
+    """The service's answer is not the stream the client asked for: the relay stops here, and the
+    error event says why."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f'the service answered {status}')
+        self.status = status
+
+
+class _StreamAnswer(AnswerHead):
+    """The answer of the service to a held stream. The stream has its own head already, so the
+    head of the service is dropped and only read: for its status, and for how its body is framed.
+    The body is passed on without the marks between chunks, because the open stream has none."""
+
+    def __init__(self) -> None:
+        super().__init__(may_switch=False)
+        self._head = b''
+        self._body: Body | None = None      # None: the body ends when the service closes
+
+    @property
+    def ended(self) -> bool:
+        """The service sent all of its answer, as far as its framing can tell."""
+        return self.complete and (self._body is None or self._body.done)
+
+    def take(self, data: bytes) -> bytes:
+        """The part of the stream in ``data``."""
+        was = self.complete
+        out = self.feed(data)
+        if not self.complete:
+            return b''
+        if not was:
+            out = out[len(self._head):]
+        if self.status != 200:
+            raise _StopRelay(self.status)
+        if self._body is None:
+            return out
+        try:
+            return self._body.feed(out)
+        except BadRequest:
+            raise BadAnswer('its body cannot be understood') from None
+
+    def _clean(self, head: bytes) -> bytes:
+        self._head = super()._clean(head)
+        fields = {name.strip().lower(): value.strip().lower() for name, _, value in
+                  (line.partition(b':') for line in self._head.split(b'\r\n')[1:])}
+        if b'chunked' in fields.get(b'transfer-encoding', b''):
+            self._body = Body(None)
+        elif fields.get(b'content-length', b'').isdigit():
+            self._body = Body(int(fields[b'content-length']))
+        return self._head
 
 
 class _Room:

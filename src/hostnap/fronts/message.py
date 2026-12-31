@@ -6,10 +6,12 @@ programs could read in two ways is therefore refused here, instead of being pass
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network, ip_address
+from typing import Protocol
 
 Header = tuple[str, str]
 
@@ -218,6 +220,8 @@ def request_for_service(request: Request, peer: str, rules: HeaderRules, *,
     """The head to send. The service answers this one request and closes. ``held`` is the length of
     a body that was read completely beforehand."""
     trusted = rules.trusts(peer)
+    if trusted:
+        _login_once(request, rules)
     unwanted = [*_ONE_HOP, *_tokens(request.headers)]
     if held is not None:
         unwanted += ['content-length', 'transfer-encoding']
@@ -233,6 +237,25 @@ def request_for_service(request: Request, peer: str, rules: HeaderRules, *,
     else:
         headers.append(('Connection', 'close'))
     return _head(f'{request.method} {request.target} HTTP/1.{request.minor}', headers)
+
+
+def check_login(request: Request, peer: str, rules: HeaderRules) -> None:
+    """Raises BadRequest for a request of a trusted proxy whose login headers cannot be relied on.
+    A front that holds a request asks this before it wakes anything or answers anything."""
+    if rules.trusts(peer):
+        _login_once(request, rules)
+
+
+def _login_once(request: Request, rules: HeaderRules) -> None:
+    """A trusted proxy sends each login header exactly once, and with a value. Two identities are
+    refused rather than ranked, because header order must not decide a login; a blank one means
+    the chain was bypassed, and the service must never see it."""
+    login = _NameMatcher(rules.stripped)
+    if any(not value.strip() for name, value in request.headers if login(name)):
+        raise BadRequest(400, 'A login header of the proxy has no value.')
+    folded = [name.lower().replace('_', '-') for name, _ in request.headers if login(name)]
+    if len(folded) != len(set(folded)):
+        raise BadRequest(400, 'The proxy sent the same login header twice.')
 
 
 def _forwarded(request: Request, peer: str, *, trusted: bool) -> list[Header]:
@@ -291,6 +314,44 @@ class AnswerHead:
         else:
             kept.append(('Connection', 'close'))
         return _head(first.decode('latin-1'), kept)
+
+
+class _Writes(Protocol):
+    """What an EventStream writes to: a connection that carries a stream."""
+
+    def settimeout(self, seconds: float) -> None: ...
+
+    def sendall(self, data: bytes) -> None: ...
+
+
+class EventStream:
+    """An event stream that the front itself opens, for a request that asked for one. Its head
+    goes out at once; after that the stream carries comments that keep the connection alive while
+    the host wakes, and one error event that ends it. Writes are like ``relay.say``'s, but an
+    OSError is not hushed: it ends the stream, because the client is gone."""
+
+    def __init__(self, client: _Writes, timeout_s: float) -> None:
+        self._client = client
+        self._timeout = timeout_s
+
+    @property
+    def head(self) -> bytes:
+        return _head('HTTP/1.1 200 OK', [('Content-Type', 'text/event-stream'),
+                                         ('Cache-Control', 'no-store'), ('Connection', 'close')])
+
+    def start(self) -> None:
+        self._write(self.head)
+
+    def comment(self, text: str) -> None:
+        self._write(f': {" ".join(text.split())}\n\n'.encode())    # one line, whatever the text is
+
+    def failure(self, text: str) -> None:
+        error = json.dumps({'error': {'message': text}})
+        self._write(f'data: {error}\n\n'.encode())
+
+    def _write(self, data: bytes) -> None:
+        self._client.settimeout(self._timeout)
+        self._client.sendall(data)
 
 
 @dataclass(frozen=True)

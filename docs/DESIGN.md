@@ -344,7 +344,9 @@ awake, any other request of the service's own site counts as use once it has bee
 than a poll (90 s). TCP fronts
 hold the connection, wake, connect when ready, replay the bytes read and copy. HTTP fronts show
 a 503 starting page that polls a passive status address, or hold the request and forward it
-once. There is no address take-over (ARP) in this version.
+once. A held request that asked for an event stream is answered at once with a 200 and kept alive
+by comments while the host wakes, then carries the service's stream; a failure is said in the
+stream, never as a second status line. There is no address take-over (ARP) in this version.
 
 ## 10. API and CLI
 

@@ -13,6 +13,11 @@ The first version.
 - Says why the host is on or off: `hostnap why`.
 - Wakes over IPMI, Redfish, Wake-on-LAN or a command of your own.
 - Wake fronts for TCP, HTTP and Wake-on-LAN, which wake the host when somebody uses a service.
+- A held wake-front request that asked for an event stream is answered at once and kept alive with
+  comments while the host wakes; the service's stream is copied into it, and a failure ends it with
+  one error event. The front's status and wake answers gained `over` and `joined`.
+- A trusted proxy that sends a login header twice, or without a value, is refused with a 400 before
+  anything wakes.
 - Backup windows with proof that each backup has worked.
 - Claims for graphics cards that end by themselves.
 - Checks of your own: a program tells hostnap that the host is in use, that a job runs, or that

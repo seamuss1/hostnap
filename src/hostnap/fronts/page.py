@@ -27,11 +27,13 @@ _TITLES = {State.READY: 'It is ready', State.ASLEEP: 'It is asleep', State.WAKIN
 
 def status(view: View, service: str) -> dict[str, object]:
     return {'service': service, 'state': view.state.value, 'title': _TITLES[view.state], 'text': view.text,
-            'elapsed_s': None if view.elapsed_s is None else round(view.elapsed_s)}
+            'elapsed_s': None if view.elapsed_s is None else round(view.elapsed_s), 'over': view.over}
 
 
-def as_json(view: View, service: str, code: int = 200) -> Reply:
-    return Reply(code, json.dumps(status(view, service)).encode() + b'\n', 'application/json',
+def as_json(view: View, service: str, code: int = 200, **extra: object) -> Reply:
+    found = status(view, service)
+    found.update(extra)
+    return Reply(code, json.dumps(found).encode() + b'\n', 'application/json',
                  _signs(view) if code == 503 else ())
 
 

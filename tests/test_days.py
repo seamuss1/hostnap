@@ -191,6 +191,19 @@ class Days(unittest.TestCase):
 
 
 class Ordinary(Days):
+    def test_an_ordinary_backup_window_over_an_hour_does_not_raise_awake_long(self) -> None:
+        world = small_lab()
+        world.guests[4001].backup_s = 65 * MINUTE
+        more = NIGHTLY.replace('max_runtime = "1h"', 'max_runtime = "90m"', 1)
+        lab = self.lab(settings(more=more, sleep='awake_alert = "1h"'), world)
+        lab.run_to(self.at(2.5, 1) + HOUR + 10 * MINUTE)
+        self.assertTrue(lab.app.backup.current())
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertNotIn('awake-long', lab.alerts())
+        self.falls_asleep(lab, 2 * HOUR)
+        self.assertEqual(lab.app.backup.history(1)[0].result, 'ok')
+        self.assertNotIn('awake-long', lab.alerts())
+
     def test_three_days_with_backups_a_film_in_the_evening_and_a_visitor_at_noon(self) -> None:
         lab = self.lab(settings(more=NIGHTLY + EVENING, power=IPMI + PLUG))
         world = lab.world

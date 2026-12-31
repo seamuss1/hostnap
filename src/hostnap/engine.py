@@ -810,8 +810,10 @@ class Engine:
         # Only hostnap's own limits keep it on, or sleeps that fail. The owner has heard of those already.
         limited = {one.key for one in now.standing} <= LIMITS and (
             bool(now.standing) or tx.get(DRAIN_FAILURES) is not None)
+        scheduled_backup = any(one.key.startswith('backup-window:') for one in now.standing)
         conditions = {
-            'awake-long': (up and not used and not virtual, self._sleep.awake_alert_s),
+            'awake-long': (up and not used and not virtual and not scheduled_backup,
+                           self._sleep.awake_alert_s),
             'hold-long': (held, self._sleep.lease_alert_s),
             'not-joined': (view.api and isinstance(view, PveView) and view.joined is False, NOT_JOINED_S),
             'power-unknown': (view.power is Power.UNKNOWN and not now.power.findings

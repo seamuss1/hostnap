@@ -378,6 +378,13 @@ class TickLimit(unittest.TestCase):
         self.assertEqual(tick_limit_s(slowest),
                          LOOK_S + 50 + 5 * (WRITE_S + 3 * answer) + bmc + LOCK_WAIT_S)
 
+    def test_the_tick_limit_includes_the_hook_timeouts(self) -> None:
+        """One hook runs in one tick, so the limit grows by the longest hook, not by all of them."""
+        base = tick_limit_s(config())
+        two = ('[[host.hook]]\nname = "a"\nmoment = "before-stop"\ncommand = ["/bin/a"]\ntimeout = "30s"\n'
+               '[[host.hook]]\nname = "b"\nmoment = "before-start"\ncommand = ["/bin/b"]\ntimeout = "10s"')
+        self.assertEqual(tick_limit_s(config(more=two)), base + 30)
+
     def test_everything_a_tick_may_wait_for_counts(self) -> None:
         plain = config()
         base, host = tick_limit_s(plain), plain.host

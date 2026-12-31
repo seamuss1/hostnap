@@ -37,6 +37,7 @@ from .config import (
 from .engine import Engine, drilled
 from .fronts import LOGIN_HEADERS, Fronts, HeaderRules
 from .holds import WakeLimits
+from .hooks import HookRunner
 from .idle_stop import IdleStops
 from .model import BadConfig, HostnapError, Refused, Unavailable
 from .ports import Clock, Network, Notifier, Runner, Transport
@@ -171,7 +172,9 @@ def _join(config: Config, ports: Ports, store: Store, pve: PveClient, driver: Dr
     # Fronts come after the claims: a claim that takes a card in this tick is seen by a front that
     # would start another guest on it. Idle stops come after the fronts: a guest that a front
     # started in this tick is not looked at again in this one.
-    engine = Engine(config, store, clock, pve, panel, [probes, claims, backup, fronts, idle_stops], ssh=ssh)
+    hooks = HookRunner(host, ports.runner, store)
+    engine = Engine(config, store, clock, pve, panel, [probes, claims, backup, fronts, idle_stops], ssh=ssh,
+                    hooks=hooks)
     return App(config, clock, store, pve, panel, probes, claims, backup, fronts, idle_stops,
                Alerts(store, notifier, host.name), engine, ports, limits, tick_limit_s(config))
 
@@ -250,6 +253,7 @@ def tick_limit_s(config: Config) -> float:
     waits = [
         LOOK_S,                                                 # the look at Proxmox
         max((check.timeout_s for check in host.checks), default=0.0),   # they run side by side
+        max((hook.timeout_s for hook in host.hooks), default=0.0),      # one hook runs in one tick
         # One effect of the engine and one of each part that acts: claims, backup, fronts and
         # idle stops.
         5 * (WRITE_S * endpoints + QUESTIONS * question),

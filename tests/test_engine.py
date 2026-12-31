@@ -12,6 +12,7 @@ from typing import Any
 from hostnap import holds
 from hostnap.engine import report
 from hostnap.model import Blocker, Kind, Mode, Phase, Refused
+from hostnap.ports import Finished
 from hostnap.sim.crash import Cut, Outage, When
 from hostnap.sim.truth import Actor
 from hostnap.sim.world import PERSON, HostState
@@ -1649,6 +1650,334 @@ class SleepNow(EngineTest):
         lab = self.asleep()
         with self.assertRaisesRegex(Refused, 'not awake'):
             lab.engine.sleep_now('me')
+
+
+class Hooks(EngineTest):
+    """The owner's own programs at the four moments, as the engine meets them in a whole sleep."""
+
+    def hook(self, moment, name='gate', *, guest=None, command='/usr/local/bin/my-hook'):
+        lines = ['[[host.hook]]', f'moment = "{moment}"', f'name = "{name}"', f'command = ["{command}"]']
+        if guest is not None:
+            lines.append(f'guest = {guest}')
+        return '\n'.join(lines) + '\n'
+
+    def program(self, code=0, *, lab=None, what=None):
+        """A hook program. When ``what`` is given it writes one line of the world's ledger, so a test
+        can put the run of the program beside what the engine asked of the host."""
+        def run(argv, stdin, env):
+            if lab is not None and what is not None:
+                lab.world.note(Actor.CONTROLLER, what, env.get('HOSTNAP_GUEST', ''))
+            return Finished(code, '', '')
+        return run
+
+    def runs(self, lab):
+        return [one for one in lab.simulation.runner.started if one.argv[0].endswith('my-hook')]
+
+    def ledger_index(self, lab, what, subject=None):
+        for number, entry in enumerate(lab.world.ledger):
+            if entry.what == what and subject in (None, entry.subject):
+                return number
+        return -1
+
+    def test_a_host_with_a_hook_that_passes_goes_on_to_sleep(self) -> None:
+        lab = self.lab(config(more=self.hook('before-drain')))
+        lab.simulation.runner.programs['my-hook'] = self.program(0)
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(len(self.runs(lab)), 1)
+        self.assertIn('HOSTNAP_MOMENT', self.runs(lab)[0].env)
+
+    def test_a_before_drain_hook_that_fails_keeps_the_host_awake(self) -> None:
+        lab = self.lab(config(more=self.hook('before-drain')))
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.run(IDLE_S + 2 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertIn('hook-failed', lab.causes())
+        self.assertEqual(len(self.runs(lab)), 1, 'the failed verdict stands until the next drain')
+
+    def test_a_failing_before_drain_hook_is_tolerated_after_the_pause(self) -> None:
+        lab = self.lab(config(more=self.hook('before-drain'), sleep='fault_tolerance = "10m"'))
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.until(Phase.DRAINING)
+        self.assertIn('fault-tolerated', lab.causes())
+        # Once the fault is tolerated, the next drain is a new attempt, and the hook runs again
+        # before the drain begins. Its failure no longer keeps the host awake a second time.
+        self.assertEqual(len(self.runs(lab)), 2)
+
+    def test_a_before_stop_hook_runs_before_the_guest_is_asked_to_stop(self) -> None:
+        lab = self.lab(config(more=self.hook('before-stop', guest=4001)))
+        lab.simulation.runner.programs['my-hook'] = self.program(0, lab=lab, what='hook.ran')
+        lab.until(Phase.ASLEEP)
+        self.assertLess(self.ledger_index(lab, 'hook.ran', '4001'),
+                        self.ledger_index(lab, 'guest.shutdown', 'guest:4001'))
+
+    def test_a_before_stop_hook_that_fails_cancels_the_drain_and_the_guest_is_not_stopped(self) -> None:
+        lab = self.lab(config(more=self.hook('before-stop', guest=4001)))
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.run(IDLE_S + 4 * MINUTE)
+        self.assertIn('hook-failed', lab.causes())
+        self.assertEqual(self.ledger_index(lab, 'guest.shutdown', 'guest:4001'), -1,
+                         'the guest was never asked to stop')
+
+    def test_a_before_stop_hook_without_a_guest_runs_for_every_guest(self) -> None:
+        lab = self.lab(config(more=self.hook('before-stop')))
+        lab.simulation.runner.programs['my-hook'] = self.program(0, lab=lab, what='hook.ran')
+        lab.until(Phase.ASLEEP)
+        told = {entry.subject for entry in lab.world.entries('hook.ran')}
+        self.assertEqual(told, {'4001', '4101'})
+
+    def test_a_before_start_hook_runs_before_the_guest_is_started(self) -> None:
+        lab = self.lab(config(more=self.hook('before-start', guest=4001)))
+        lab.world.guests[4001].onboot = False      # Proxmox leaves it to hostnap to start it
+        lab.simulation.runner.programs['my-hook'] = self.program(0, lab=lab, what='hook.ran')
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.settled()
+        self.assertLess(self.ledger_index(lab, 'hook.ran', '4001'),
+                        self.ledger_index(lab, 'guest.start', 'guest:4001'))
+
+    def test_a_before_start_hook_that_fails_refuses_the_start(self) -> None:
+        lab = self.lab(config(more=self.hook('before-start', guest=4001)))
+        lab.world.guests[4001].onboot = False
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertIn('hook-failed', lab.causes())
+        self.assertEqual(self.ledger_index(lab, 'guest.start', 'guest:4001'), -1,
+                         'the guest was never started')
+
+    def test_an_after_wake_hook_that_fails_does_not_undo_the_wake(self) -> None:
+        lab = self.lab(config(more=self.hook('after-wake')))
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.run(MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertIn('hook-failed', lab.causes())
+        lab.settled()
+
+    def test_an_after_wake_hook_runs_once_per_wake(self) -> None:
+        lab = self.lab(config(more=self.hook('after-wake')))
+        lab.simulation.runner.programs['my-hook'] = self.program(0)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        lab.run(2 * MINUTE)
+        self.assertEqual(len(self.runs(lab)), 1)
+
+    def test_a_failed_before_start_hook_is_pending_across_a_restart(self) -> None:
+        lab = self.lab(config(more=self.hook('before-start', guest=4001)))
+        lab.world.guests[4001].onboot = False
+        lab.simulation.runner.programs['my-hook'] = self.program(1)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.run(10 * MINUTE, until=lambda: len(self.runs(lab)) >= 1)
+        before = len(self.runs(lab))
+        self.assertGreaterEqual(before, 1)
+        lab.restart()
+        lab.run(5 * MINUTE)
+        self.assertEqual(len(self.runs(lab)), before, 'the failed verdict stands, it is not run again')
+
+    def test_a_demand_that_arrives_while_the_hook_runs_delays_the_drain(self) -> None:
+        lab = self.lab(config(more=self.hook('before-drain')))
+
+        def program(argv, stdin, env):
+            lab.demand()                       # somebody wants the host while the program runs
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.run(IDLE_S + 2 * MINUTE)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertEqual(len(self.runs(lab)), 1)
+        self.assertNotIn('drain-started', lab.causes())
+
+    def test_a_failing_before_start_hook_does_not_hold_up_the_other_guests(self) -> None:
+        """Two guests that Proxmox leaves to hostnap. The hook of the first one to start fails: the
+        other is started at once, and the first waits for the next round, not for the end of this
+        one. Its intent is saved with the time of the refusal, so it is passed over for a while."""
+        lab = self.lab(config(more=self.hook('before-start', guest=4101)))
+        lab.world.guests[4001].onboot = False
+        lab.world.guests[4101].onboot = False
+        lab.simulation.runner.programs['my-hook'] = self.program(1, lab=lab, what='hook.ran')
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.run(10 * MINUTE, until=lambda: bool(lab.world.entries('guest.start', 'guest:4001')))
+        told = lab.world.entries('hook.ran')
+        starts = lab.world.entries('guest.start', 'guest:4001')
+        self.assertTrue(told, 'the hook never ran')
+        self.assertTrue(starts, 'the other guest was never started')
+        self.assertLessEqual(starts[0].at - told[0].at, MINUTE,
+                             'the other guest waited for the hook of the first one')
+        self.assertEqual(lab.world.entries('guest.start', 'guest:4101'), [],
+                         'the guest whose hook failed was started anyway')
+
+    def test_a_new_drain_after_a_demand_runs_the_before_drain_hook_again(self) -> None:
+        """The verdict of a hook stands for one attempt only. A demand ends the first drain before
+        it began; when the host goes to sleep again, that is a new attempt, and the program runs
+        once more before the drain begins."""
+        lab = self.lab(config(more=self.hook('before-drain')))
+        once: list[bool] = []
+
+        def program(argv, stdin, env):
+            if not once:
+                once.append(True)
+                lab.tx(lambda tx: holds.demand(tx, 'cli', 'while the hook runs', explicit=True,
+                                               ttl_s=2 * MINUTE))
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.run(20 * MINUTE, until=lambda: lab.phase is Phase.ASLEEP)
+        self.assertEqual(len(self.runs(lab)), 2, 'the hook did not run again for the second drain')
+
+    def test_a_before_start_hook_that_fails_one_round_passes_the_next(self) -> None:
+        """The failed verdict stands for the round that gave it. In the next round the attempt is
+        another one, the hook runs again, and this time it passes: the guest is started."""
+        lab = self.lab(config(more=self.hook('before-start', guest=4001)))
+        lab.world.guests[4001].onboot = False
+        calls: list[str] = []
+
+        def program(argv, stdin, env):
+            calls.append(env.get('HOSTNAP_GUEST', ''))
+            return Finished(1 if len(calls) == 1 else 0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.run(30 * MINUTE, until=lambda: bool(lab.world.entries('guest.start', 'guest:4001')))
+        self.assertTrue(lab.world.entries('guest.start', 'guest:4001'), 'the guest was never started')
+        self.assertEqual(calls, ['4001', '4001'], 'the hook did not run once in each round')
+
+    def test_a_tolerated_before_drain_fault_stays_tolerated_across_a_sleep(self) -> None:
+        """A fault that was tolerated is not repaired: it stays on the ledger, still tolerated,
+        through a whole sleep and wake, and the next sleep begins without waiting for it again.
+        Only when the hook passes again is the end told, once, by the engine's ledger."""
+        lab = self.lab(config(more=self.hook('before-drain'), sleep='fault_tolerance = "10m"',
+                              wake='linger = "1m"'))
+        passing: list[bool] = []
+        leased: list[bool] = []
+
+        def program(argv, stdin, env):
+            if passing:
+                if not leased:
+                    leased.append(True)
+                    # A lease keeps the host on, so the end of the fault can be told while it is awake.
+                    lab.tx(lambda tx: holds.acquire(tx, 'me', 'the check waits for the end', 3600))
+                return Finished(0, '', '')
+            return Finished(1, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.until(Phase.ASLEEP)
+        self.assertEqual(len(self.runs(lab)), 2, 'the hook did not run again for the drain that began')
+        self.assertEqual(lab.causes().count('fault-tolerated'), 1)
+        self.assertNotIn('fault-cleared', lab.causes())
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        at = lab.world.now
+        lab.run(10 * MINUTE, until=lambda: lab.phase is Phase.DRAINING)
+        self.assertLess(lab.world.now - at, 7 * MINUTE, 'the next sleep waited for the tolerance again')
+        self.assertEqual(lab.causes().count('fault-tolerated'), 1, 'the fault was told of as new again')
+        self.assertNotIn('fault-cleared', lab.causes())
+        with lab.store.read() as tx:
+            fault = next((one for one in tx.faults() if one.key == 'hook-failed:gate'), None)
+        self.assertIsNotNone(fault, 'the fault left the ledger')
+        self.assertIsNotNone(fault.tolerated_at, 'the fault is no longer tolerated')
+        passing.append(True)
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        self.assertTrue(lab.run(30 * MINUTE, until=lambda: 'fault-cleared' in lab.causes()),
+                        'the end of the fault was never told')
+        [end] = lab.events('fault-cleared')
+        self.assertEqual(end.detail['key'], 'hook-failed:gate')
+
+    def test_a_person_arriving_while_the_before_stop_hook_runs_is_seen_before_the_request(self) -> None:
+        """The tick that ran the program looks again before it acts. A person arrived while it ran:
+        the guest is not asked to stop, and the drain is given up."""
+        lab = self.lab(config(more=self.hook('before-stop', guest=4001)))
+
+        def program(argv, stdin, env):
+            lab.world.person_arrives(4001)
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.until(Phase.DRAINING)
+        lab.run(5 * MINUTE)
+        self.assertEqual(self.ledger_index(lab, 'guest.shutdown', 'guest:4001'), -1,
+                         'the guest was asked to stop although a person had arrived')
+        self.assertIn('drain-cancelled', lab.causes())
+        self.assertNotIn('asleep', lab.causes())
+
+    def test_a_demand_from_inside_the_before_stop_program_is_seen_before_the_request(self) -> None:
+        """The tick that ran the program looks again before it acts. Somebody asked for the host
+        while the program ran: the guest is not asked to stop."""
+        lab = self.lab(config(more=self.hook('before-stop', guest=4001)))
+
+        def program(argv, stdin, env):
+            lab.demand()
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.until(Phase.DRAINING)
+        lab.run(3 * MINUTE)
+        self.assertEqual(self.ledger_index(lab, 'guest.shutdown', 'guest:4001'), -1,
+                         'the guest was asked to stop although the host was asked for')
+        self.assertIn('drain-cancelled', lab.causes())
+
+    def test_a_repeated_stop_request_does_not_run_the_hook_again(self) -> None:
+        """The first request may never have arrived, and the engine asks again after a pause. The
+        verdict of the hook stands for the drain: the program runs once for the guest."""
+        lab = self.lab(config(more=self.hook('before-stop', guest=4001)))
+        lab.world.faults.add('pve POST */qemu/4001/status/shutdown', 'drop', times=2)
+        lab.simulation.runner.programs['my-hook'] = self.program(0)
+        lab.until(Phase.DRAINING)
+        lab.run(8 * MINUTE)
+        self.assertEqual(len(self.runs(lab)), 1, 'the hook ran again for a repeated request')
+        self.assertEqual([entry.subject for entry in self.asked(lab, 'guest.shutdown')],
+                         ['guest:4001', 'guest:4101'], 'the requests did not go as expected')
+
+    def test_a_hook_that_passes_runs_before_every_sleep_and_is_never_given_up(self) -> None:
+        """A verdict of an earlier attempt is no lost result: five sleeps are five runs."""
+        lab = self.lab(config(more=self.hook('before-drain'), wake='linger = "1m"'))
+        lab.simulation.runner.programs['my-hook'] = self.program(0)
+        for _ in range(5):
+            lab.until(Phase.ASLEEP)
+            lab.demand()
+            lab.until(Phase.AWAKE)
+        self.assertEqual(len(self.runs(lab)), 5)
+        self.assertNotIn('hook-failed', lab.causes())
+
+    def test_three_before_drain_hooks_run_in_three_ticks_and_the_host_sleeps(self) -> None:
+        more = ''.join(self.hook('before-drain', name) for name in ('one', 'two', 'three'))
+        lab = self.lab(config(more=more))
+        ran: list[str] = []
+
+        def program(argv, stdin, env):
+            ran.append(env['HOSTNAP_HOOK'])
+            return Finished(0, '', '')
+
+        lab.simulation.runner.programs['my-hook'] = program
+        lab.run(IDLE_S + 10 * MINUTE, until=lambda: lab.phase is Phase.ASLEEP)
+        self.assertEqual(lab.phase, Phase.ASLEEP)
+        self.assertEqual(ran, ['one', 'two', 'three'])
+
+    def test_a_tolerated_fault_of_the_second_hook_stays_while_the_first_runs_again(self) -> None:
+        """The first hook passes and the second keeps failing. In the next attempt the first runs
+        again in one tick and the second in the next: between them the fault is still on the ledger."""
+        more = self.hook('before-drain', 'first') + self.hook('before-drain', 'second')
+        lab = self.lab(config(more=more, sleep='fault_tolerance = "10m"', wake='linger = "1m"'))
+        lab.simulation.runner.programs['my-hook'] = (
+            lambda argv, stdin, env: Finished(1 if env['HOSTNAP_HOOK'] == 'second' else 0, '', ''))
+        lab.until(Phase.ASLEEP)
+        lab.demand()
+        lab.until(Phase.AWAKE)
+        at = lab.world.now
+        lab.run(10 * MINUTE, until=lambda: lab.phase is Phase.DRAINING)
+        self.assertLess(lab.world.now - at, 7 * MINUTE, 'the next sleep waited for the tolerance again')
+        self.assertEqual(lab.causes().count('fault-tolerated'), 1)
+        self.assertNotIn('fault-cleared', lab.causes())
+        self.assertEqual(lab.causes().count('hook-failed'), 1)
 
 
 class OutsideTheRules(EngineTest):

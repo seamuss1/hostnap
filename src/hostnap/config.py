@@ -31,7 +31,7 @@ from typing import Any, ClassVar, TypeVar, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .model import BadConfig, Kind, Role
+from .model import BadConfig, HookMoment, Kind, Role
 from .schedule import DAY_NAMES, EVERY_DAY, Schedule, load_zone, parse_days, parse_time
 
 MINUTE = 60
@@ -255,6 +255,10 @@ def _role(value: Any) -> Role:
 def _check_kind(value: Any) -> Kind:
     # A custom check reports use, work or a danger. 'fault' is hostnap's own finding.
     return Kind(_choice(Kind.IN_USE, Kind.JOB, Kind.UNSAFE)(value))
+
+
+def _moment(value: Any) -> HookMoment:
+    return HookMoment(_choice(*HookMoment)(value))
 
 
 def _list_of(read_one: _Reader, *, repeats: bool = False) -> _Reader:
@@ -773,6 +777,18 @@ class CheckConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
+class HookConfig:
+    """[[host.hook]]: your own program that runs at a fixed moment of the sleep and the wake."""
+    moment: HookMoment = _setting(_moment, 'when the program runs')
+    name: str = _setting(_name, 'a name for status and events')
+    command: tuple[str, ...] = _setting(_command, 'the program; exit code 0 means "done", anything else, a '
+                          'timeout or a start failure is the failure of the moment')
+    timeout_s: float = _setting(_duration(1, 5 * MINUTE), 'longer than this the program is stopped and the '
+                                'failure of the moment applies', unit='duration', default=20.0)
+    guest: int | None = _setting(_vmid, 'run only before this guest is stopped or started', default=None)
+
+
+@dataclass(frozen=True, kw_only=True)
 class HostConfig:
     """[host]: the machine that sleeps."""
     name: str = _setting(_node, 'its name in messages and in Proxmox; a drill asks you to type it')
@@ -786,6 +802,7 @@ class HostConfig:
     guests: tuple[GuestConfig, ...] = _table(GuestConfig, key='guest', many=True)
     gpus: tuple[GpuConfig, ...] = _table(GpuConfig, key='gpu', many=True)
     checks: tuple[CheckConfig, ...] = _table(CheckConfig, key='check', many=True)
+    hooks: tuple[HookConfig, ...] = _table(HookConfig, key='hook', many=True)
 
     def guest(self, vmid: int) -> GuestConfig | None:
         return next((guest for guest in self.guests if guest.vmid == vmid), None)
@@ -1225,6 +1242,10 @@ def _checks(config: Config) -> Iterator[_Check]:
     yield _check_repeats('host.check', host.checks, 'name')
     for path, check in _numbered('host.check', host.checks):
         yield _check_guests(f'{path}.guest', _present(check.guest), host)
+    yield _check_hook_repeats('host.hook', host.hooks)
+    for path, hook in _numbered('host.hook', host.hooks):
+        yield _check_hook(path, hook)
+        yield _check_guests(f'{path}.guest', _present(hook.guest), host)
     yield _check_repeats('host.wake.schedule', host.wake.schedules, 'name')
     for path, wake in _numbered('host.wake.schedule', host.wake.schedules):
         yield _check_schedule(path, wake)
@@ -1334,6 +1355,27 @@ def _check_guests(path: str, vmids: Iterable[int], host: HostConfig) -> _Check:
     for vmid in vmids:
         if vmid not in known:
             yield Problem(path, f'names guest {vmid}, which has no [[host.guest]] entry')
+
+
+def _check_hook_repeats(path: str, hooks: Sequence[HookConfig]) -> _Check:
+    """A name tells the failure of one hook apart from every other, in the alerts and in the fault
+    ledger. Two hooks with the same name would tell one another's failure as their own, whatever
+    their moment and guest."""
+    seen: dict[Any, str] = {}
+    for place, hook in _numbered(path, hooks):
+        try:
+            first = seen.setdefault(hook.name, place)
+        except _SkipCheck:
+            continue
+        if first != place:
+            yield Problem(f'{place}.name', f'is the same as in {first}',
+                          'A hook name must be unique, whatever its moment and guest.')
+
+
+def _check_hook(path: str, hook: HookConfig) -> _Check:
+    if hook.guest is not None and hook.moment in (HookMoment.BEFORE_DRAIN, HookMoment.AFTER_WAKE):
+        yield Problem(f'{path}.guest', f'cannot be set for the moment "{hook.moment}"',
+                      'That moment runs for the host as a whole, not for one guest. Leave guest out.')
 
 
 def _check_idle_stop(path: str, guest: GuestConfig) -> _Check:

@@ -126,6 +126,53 @@ answer, the host stays on too, because nobody has said that nothing would be los
 get an alert (`awake_alert`). So write such a check only for a loss that you can name, and make it
 answer reliably.
 
+## Your own programs at fixed moments
+
+A check asks whether the host is busy. A hook does something else: it runs your own program at one of
+four fixed moments, so that you can act before hostnap changes the host.
+
+```toml
+[[host.hook]]
+moment = "before-drain"
+name = "freeze"
+command = ["/usr/local/lib/hostnap/freeze"]
+
+[[host.hook]]
+moment = "before-stop"
+name = "pause-replication"
+command = ["/usr/local/lib/hostnap/pause-replication"]
+guest = 4001
+```
+
+The moments are `before-drain` (before the host starts to go to sleep), `before-stop` (before a guest
+is asked to stop), `before-start` (before a guest is started), and `after-wake` (after the host is
+awake again).
+
+A hook gets nothing on its input. It is told of itself by environment: `HOSTNAP_HOOK`,
+`HOSTNAP_MOMENT`, `HOSTNAP_HOST`, and, for `before-stop` and `before-start` of one guest,
+`HOSTNAP_GUEST`. Its verdict is its exit status alone: 0 is done, and any other exit, a timeout (20
+seconds by default), or a program that cannot start is the failure of the moment. What it printed is
+never kept.
+
+One hook runs in one tick, so a slow hook delays the next tick and no more. A hook without `guest`
+runs for every guest that is stopped or started; one with `guest` only for that guest.
+
+When a hook fails, hostnap tells you with an alert (`hook-failed`), once, and tells you again when
+that hook next passes. What the failure does depends on the moment:
+
+- `before-drain`: the host stays awake, as with any other fault, for the time of `fault_tolerance`
+  at most (one hour unless you set it). After that the failure no longer keeps the host awake. The
+  hook runs again each time hostnap is about to go to sleep.
+- `before-stop`: the sleep is given up and no guest is stopped. hostnap tries again after the
+  pauses of `drain_retry`.
+- `before-start`: that guest is not started in this round. hostnap starts the other guests and
+  runs the hook again in the next round.
+- `after-wake`: the hook runs when the guests are back, also after a sleep that was given up. A
+  failure changes nothing else.
+
+Every hook needs a name of its own. After a hook has run, hostnap looks at the host again before it
+acts, so use that began while the hook ran still counts.
+
 ## Can I wake the host from my phone?
 
 Open a [wake front](wake-fronts.md) in the browser, or let an app send `POST /v1/wake` to the

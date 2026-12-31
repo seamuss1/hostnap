@@ -88,6 +88,8 @@ CAUSES: dict[str, Severity] = {
     'restored': Severity.INFO,
     'awake-long': Severity.ALERT,
     'hold-long': Severity.ALERT,
+    # hooks: the owner's own programs at fixed moments
+    'hook-failed': Severity.ALERT,
     # engine: faults, drill, mode
     'fault-tolerated': Severity.ALERT,
     'fault-cleared': Severity.NOTICE,

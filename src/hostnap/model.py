@@ -39,6 +39,14 @@ class Kind(StrEnum):
     FAULT = 'fault'     # broken or unreadable, not in use: overruled after the tolerance
 
 
+class HookMoment(StrEnum):
+    """When one of the owner's own hook programs runs. The moment decides what a failure means."""
+    BEFORE_DRAIN = 'before-drain'   # before a drain begins; a failure keeps the host awake as a fault
+    BEFORE_STOP = 'before-stop'     # before a guest is asked to stop; a failure cancels the drain
+    BEFORE_START = 'before-start'   # before a guest is started; a failure refuses the start
+    AFTER_WAKE = 'after-wake'       # after the host is awake again; a failure is told of only
+
+
 class Role(StrEnum):
     """What a guest means for sleep."""
     SERVICE = 'service'      # goes down and comes back with the host; its traffic counts as use

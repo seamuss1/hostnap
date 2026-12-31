@@ -621,8 +621,10 @@ class _Examination:
                         'whether alerts arrive.')
 
     def programs(self) -> Iterator[Finding]:
-        """The owner's own. The one that switches the host on belongs to the power."""
-        commands = [self.config.notify.command, *(check.command for check in self.host.checks)]
+        """The owner's own. The one that switches the host on belongs to the power. A hook is never
+        run here: only its program file is looked for, as with the checks."""
+        commands = [self.config.notify.command, *(check.command for check in self.host.checks),
+                    *(hook.command for hook in self.host.hooks)]
         for path in dict.fromkeys(command[0] for command in commands if command):
             yield from self._program(path)
 

@@ -87,6 +87,7 @@ come twice, and none is lost.
 | `guest-stop-failed` | a guest still runs after its claim | A claim on a graphics card had started it, and it does not go down after the claim; or an on-demand guest that fell idle was asked to shut down, and it does not go. hostnap tries again for a day, then leaves it to you. |
 | `awake-long` | is on without being used | Something other than use has kept it on for 4 hours. |
 | `hold-long` | has been kept on for long | A lease or claim alone has kept it on for 12 hours. |
+| `hook-failed` | a program of yours failed | Your hook ended badly; the text says which one and at which moment. |
 | `fault-tolerated` | something is broken | It has lasted for an hour and no longer keeps the host on. |
 | `power-unknown` | on or off is not known | hostnap switches nothing off meanwhile. |
 | `tick-failed` | hostnap itself has a problem | Please report it if it comes back. |

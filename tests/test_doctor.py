@@ -941,6 +941,17 @@ class Backups(Case):
         self.expect(checkup, 'program:/usr/local/bin/notify', FAIL, 'is missing')
         self.expect(checkup, 'program:/usr/local/bin/queue', FAIL, 'is missing')
 
+    def test_a_hook_program_that_is_missing_is_named_and_never_run(self):
+        """The check looks for the file of a hook program, as it does for the checks' own programs.
+        It never runs the program itself."""
+        hook = ('[[host.hook]]\nmoment = "before-stop"\nname = "gate"\nguest = 4001\n'
+                'command = ["/usr/local/bin/my-hook"]\n')
+        checkup = self.check(swap={'[[front]]': hook + '\n[[front]]'})
+        self.expect(checkup, 'program:/usr/local/bin/my-hook', FAIL, 'is missing')
+        started = self.lab.simulation.runner.started
+        self.assertEqual([run.argv for run in started if run.argv[0].endswith('my-hook')], [],
+                         'the check ran the hook program')
+
     def test_a_target_that_does_not_let_hostnap_in(self):
         nas = self.world.machines['nas']
         nas.refuses_login = True

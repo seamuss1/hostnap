@@ -15,6 +15,7 @@ from typing import Any
 from hostnap import holds
 from hostnap.config import Config, parse
 from hostnap.engine import Engine, drilled
+from hostnap.hooks import HookRunner
 from hostnap.model import Blocker, Mode, Phase
 from hostnap.parts import Look
 from hostnap.power import PowerPanel, ShellyMeter, build_driver
@@ -173,7 +174,8 @@ class Lab:
                                                  '/etc/hostnap/known_hosts')) if self.ssh else None
         probes = Probes(host, runner=ports.runner, panel=panel, token_id=pve.token_id,
                         drilled=lambda: drilled(store, panel))
-        engine = Engine(self.config, store, ports.clock, pve, panel, [probes, self.part], ssh=ssh)
+        engine = Engine(self.config, store, ports.clock, pve, panel, [probes, self.part], ssh=ssh,
+                        hooks=HookRunner(host, ports.runner, store))
         return Process(engine, store, panel, ports)
 
     def tick(self, process: Process) -> float:

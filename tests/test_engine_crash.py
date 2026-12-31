@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from hostnap.model import Phase
+from hostnap.ports import Finished
 from hostnap.sim.crash import Cut, Outage, When
 from tests.test_engine_support import WOL, Lab, config
 
@@ -20,15 +21,21 @@ CONTROLLER_ONLY = {'down_s': 30.0}
 RESTARTED_AT_ONCE = {'down_s': 1.0, 'reboots': False}     # the last request is still on its way
 WHOLE_SITE = {'host_too': True}
 ALL = bool(os.environ.get('HOSTNAP_ALL_CUTS'))
+# One of the owner's own programs at two of the fixed moments, so a day runs hooks at the drain and
+# at the wake. The names differ, for a name must be unique. The program ends well; a cut only ever
+# loses its result, never changes its answer.
+HOOKS = ('[[host.hook]]\nmoment = "before-drain"\nname = "gate"\ncommand = ["/usr/local/bin/my-hook"]\n'
+         '[[host.hook]]\nmoment = "after-wake"\nname = "wake-gate"\ncommand = ["/usr/local/bin/my-hook"]\n')
 
 
 class Crashes(unittest.TestCase):
     def day(self, outages: Sequence[Outage] = (), *, ask: Phase | None = None, power: str = '',
             after_mains: str = 'last', on_start: Callable[[Lab], None] = lambda lab: None,
-            **options: Any) -> Lab:
+            more: str = '', **options: Any) -> Lab:
         """One sleep and one wake, then a second sleep. ``ask``: somebody wants the host as soon as it
         is in this phase. The lab is closed when this returns."""
-        settings = config(idle='1m', check='15s', wake='linger = "1m"', **({'power': power} if power else {}))
+        settings = config(idle='1m', check='15s', wake='linger = "1m"', more=more,
+                          **({'power': power} if power else {}))
         lab = Lab(settings, standalone=bool(power), outages=outages, **options)
         try:
             self.live(lab, after_mains, ask, on_start)
@@ -94,6 +101,14 @@ class Crashes(unittest.TestCase):
     def test_the_power_of_the_whole_site_fails(self) -> None:
         for number, after_mains in enumerate(('last', 'on', 'off')):
             self.sweep(WHOLE_SITE, every=37, first=number * 12, after_mains=after_mains)
+
+    def test_a_power_cut_while_one_of_the_owners_programs_runs(self) -> None:
+        """The controller is cut while one of the owner's programs runs, and the whole site loses its
+        power. The record of the hook is left running; the next process runs the program again, and
+        the sleep and the wake go on without a person."""
+        def arm(lab: Lab) -> None:
+            lab.simulation.runner.programs['my-hook'] = lambda argv, stdin, env: Finished(0, '', '')
+        self.sweep(WHOLE_SITE, every=1, at='my-hook', on_start=arm, more=HOOKS)
 
     def test_while_somebody_asks_for_the_host(self) -> None:
         for number, phase in enumerate((Phase.DRAINING, Phase.POWERING_OFF)):

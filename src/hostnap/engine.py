@@ -26,10 +26,12 @@ from typing import Any, Literal, TypeVar
 
 from . import holds
 from .config import Config, GuestConfig, WakeSchedule
+from .hooks import HookFailed, HookPassed, HookRunner, event_key
 from .model import (
     Blocker,
     Demand,
     GuestState,
+    HookMoment,
     HostnapError,
     HostView,
     Kind,
@@ -74,6 +76,7 @@ BRIEF_S = 180.0             # a failure that two looks in a row find at most, an
 
 DRAIN_FAILURES, SLEEP_REQUEST, DRILL = 'drain_failures', 'sleep_request', 'drill'
 COUNTDOWN, VIRTUAL, WATCH, MARKS = 'countdown', 'virtual_sleep', 'watch', 'schedule_marks'
+HOOK_ATTEMPT = 'hook-attempt'    # the attempt of the before-drain moment, kept in the meta table
 LIMITS = frozenset({'wake-soon', 'sleep-limit', 'drain-backoff'})
 LEASE_KEYS = ('lease:', 'claim:')
 UNSEEN = 'host-unseen'
@@ -281,8 +284,9 @@ class Engine:
     """Owns the phase of one host. ``tick`` belongs to one thread; all else may be called from any."""
 
     def __init__(self, config: Config, store: Store, clock: Clock, pve: PveClient, panel: PowerPanel,
-                 parts: Sequence[Part], *, ssh: RemoteHost | None = None) -> None:
-        """``ssh`` leads to the host itself and is only used to read its boot id."""
+                 parts: Sequence[Part], *, ssh: RemoteHost | None = None, hooks: HookRunner) -> None:
+        """``ssh`` leads to the host itself and is only used to read its boot id. ``hooks`` runs the
+        owner's own programs at the four fixed moments."""
         self._config = config
         self._host = config.host
         self._sleep = config.host.sleep
@@ -293,6 +297,7 @@ class Engine:
         self._panel = panel
         self._parts = tuple(parts)
         self._ssh = ssh
+        self._hooks = hooks
         self._step_s = config.controller.step_every_s
         self._check_s = config.controller.check_every_s
         self._linger = holds.WakeLimits(self._wake.linger_s, self._wake.cooldown_s,
@@ -318,6 +323,10 @@ class Engine:
         self._no_power_on_before = 0.0
         self._told_unsynchronised = False
         self._nudged = threading.Event()
+        # In memory on purpose: after a restart the first _begin_drain is a new attempt of the
+        # before-drain hooks, and a verdict of an older attempt is no verdict.
+        self._tick_no = 0
+        self._drain_tick: int | None = None
         with store.read() as tx:
             op = tx.operation()
             self.snapshot = Snapshot(
@@ -438,6 +447,7 @@ class Engine:
             return self._step_s
 
     def _one_tick(self) -> float:
+        self._tick_no += 1
         with self._store.read() as tx:
             op, mode, seq = tx.operation(), tx.mode(), tx.last_seq()
             # Whoever wants the host back need not wait for the checks, which can take a minute.
@@ -524,8 +534,11 @@ class Engine:
             self._expire_requests(tx, op)
             if ready and (op.phase in (Phase.AWAKE, Phase.RESTORING) or op.step == 'guests'):
                 holds.met(tx, self._linger)
+            # The hook blocker is asked in every phase the host is on, also during the drain: the
+            # fault must stay on the ledger until the before-drain hook passes again.
             blockers = {one.key: one for one in reversed(
-                [*holds.blockers(tx), *found, *self._own_blockers(tx, look, op)])}
+                [*holds.blockers(tx), *found, *self._own_blockers(tx, look, op),
+                 *self._hook_blockers(tx, look)])}
             dark = UNSEEN in blockers
             reasons = tuple(sorted((self._reason(tx, look, one, dark) for one in blockers.values()),
                                    key=lambda one: (not one.counts, list(Kind).index(one.kind), one.since)))
@@ -586,6 +599,77 @@ class Engine:
                                  f'{_span(wake.at - tx.now)}, so sleeping is not worth it.', until=wake.at))
         found += self._sleep_limit(tx)
         return found + self._drain_backoff(tx, look, op)
+
+    def _hook_blockers(self, tx: Tx, look: Look) -> list[Blocker]:
+        """A before-drain hook whose last verdict is a failure is a fault with a stable key. Like any
+        other fault it keeps the drain from beginning until it has been seen for the tolerance, and
+        is then reported and passed over. It is looked for in every phase the host is on, not only
+        in AWAKE, and whatever the attempt, so the fault stays on the ledger until the hook passes
+        again and is not called repaired during the drain. The other moments act on their failure
+        themselves."""
+        if look.view.power is Power.OFF:
+            return []
+        return [Blocker(Kind.FAULT, event_key(failed.name, failed.guest),
+                        f'Your hook "{failed.name}" failed before the drain began. The host stays '
+                        'awake until it runs well again.')
+                for failed in self._hooks.failures(tx, HookMoment.BEFORE_DRAIN, None, '')]
+
+    def _hook_gate(self, now: _Now, moment: HookMoment, guest: int | None = None) -> float | None:
+        """One of the owner's programs at a fixed moment, and what its failure does there. ``None``
+        only when no program ran in this call and the step may go on; otherwise the delay until the
+        next tick, which looks again with fresh eyes before it acts, or acts on the failure.
+
+        A failure of ``before-drain`` keeps the drain from beginning, as a fault does, until it has
+        been tolerated; one of ``before-stop`` cancels the drain, because stopping the guest is the
+        drain's one irreversible act; one of ``before-start`` refuses the start of that guest and
+        lets the others go; one of ``after-wake`` changes nothing, because the wake is decided by
+        the host alone."""
+        op = '' if moment is HookMoment.BEFORE_DRAIN else now.op.id
+        attempt = (self._drain_attempt() if moment is HookMoment.BEFORE_DRAIN
+                   else now.op.attempts if moment is HookMoment.BEFORE_START else 0)
+        verdict = self._hooks.step(moment, guest, op, attempt)
+        if not isinstance(verdict, HookFailed):
+            if isinstance(verdict, HookPassed):
+                return self._step_s if verdict.ran else None
+            return self._step_s       # HookAgain: one hook ran, the rest come in the next tick
+        if moment is HookMoment.BEFORE_DRAIN:
+            tolerated = self._hook_tolerated(verdict.hook.name, guest)
+            return None if tolerated and not verdict.ran else self._step_s
+        if moment is HookMoment.BEFORE_STOP:
+            return self._cancel(now, verdict.reason, _End.FAILED, guest=guest)
+        if moment is HookMoment.BEFORE_START:
+            return self._start_hook_refused(now, guest, verdict.reason)
+        return self._step_s if verdict.ran else None
+
+    def _hook_tolerated(self, name: str, guest: int | None = None) -> bool:
+        """Whether the fault of this hook has been seen for the tolerance, and no longer aborts the
+        drain, like any other fault."""
+        with self._store.read() as tx:
+            fault = next((one for one in tx.faults() if one.key == event_key(name, guest)), None)
+        return fault is not None and fault.tolerated_at is not None
+
+    def _drain_attempt(self) -> int:
+        """The attempt of the before-drain moment, and one more when hostnap is about to go to
+        sleep and the previous tick was not about to. The number lives in the ``meta`` table; the
+        memory of the last tick is empty after a restart, so then the first ``_begin_drain`` is a
+        new attempt and the hook runs again."""
+        last, self._drain_tick = self._drain_tick, self._tick_no
+        if last in (self._tick_no, self._tick_no - 1):
+            with self._store.read() as tx:
+                return int(tx.get(HOOK_ATTEMPT, 0))
+        with self._store.tx() as tx:
+            attempt = int(tx.get(HOOK_ATTEMPT, 0)) + 1
+            tx.put(HOOK_ATTEMPT, attempt)
+        return attempt
+
+    def _start_hook_refused(self, now: _Now, guest: int | None, why: str) -> float:
+        """The before-start hook of one guest failed. The intent of the start is saved with the time
+        of now, and no request is sent: ``_next_to_start`` passes this guest over for a while, so the
+        other guests are started, and the hook runs again in the next round."""
+        with self._store.tx() as tx:
+            op = now.op if guest is None else _intend(now.op, _starting(guest), tx.now)
+            tx.save_operation(replace(op, last_error=why))
+        return self._step_s
 
     def _unseen(self, view: HostView) -> str:
         if not view.api or view.booted_at is None or view.guests is None:
@@ -818,6 +902,12 @@ class Engine:
             return self._went_off(now)
         if self._out_of_sight_s >= STALL_S:
             return self._lost_sight(now)
+        # Only a wake that just ended begins the after-wake moment; the ticks that follow run its next
+        # hook. A host that is merely awake runs none of them.
+        if self._hooks.begun(HookMoment.AFTER_WAKE, now.op.id):
+            delay = self._hook_gate(now, HookMoment.AFTER_WAKE)
+            if delay is not None:
+                return delay
         if now.op.guests and self._bring_back_later(now):
             return 0.0
         busy = self._run_parts(now.look)
@@ -996,11 +1086,18 @@ class Engine:
         return self._cancel(now, 'Something kept changing while the guests were shut down.', _End.UNDONE)
 
     def _begin_drain(self, now: _Now, cause: str) -> float:
+        delay = self._hook_gate(now, HookMoment.BEFORE_DRAIN)
+        if delay is not None:
+            return delay
         view, drill = now.view, cause == 'drill'
         boot_id = self._boot_id()
         with self._store.tx() as tx:
             if not self._may_commit(tx, now, drill=drill):
                 return self._step_s
+            # The before-drain records stay where they are: a failed one keeps the fault on the
+            # ledger until the hook passes in a later attempt. The records of the old operation
+            # go, for the new drain makes them of no use any more.
+            self._hooks.forget(tx, None, now.op.id)
             running = _running(view)
             # What still has to come back after the last sleep comes back after this one.
             owed, _ = self._missing(tx, now.op, view, None)
@@ -1092,6 +1189,9 @@ class Engine:
     def _stop_guest(self, now: _Now, guest: GuestState) -> float:
         """Ask one guest to shut down, or ask again if nothing shows that the first request left. If the
         controller was away for longer than the guest's time, that time begins once more."""
+        delay = self._hook_gate(now, HookMoment.BEFORE_STOP, guest.vmid)
+        if delay is not None:
+            return delay
         name = _stopping(guest.vmid)
         limit_s = self._stop_limit_s(guest.vmid)
         op = now.op
@@ -1511,13 +1611,18 @@ class Engine:
             missing, stopping = self._missing(tx, op, view, None)
             done = late or not (missing or stopping)
             guest = None if done else self._next_to_start(tx, op, view, missing)
-            if guest is not None:
-                op = _intend(op, _starting(guest.vmid), tx.now)
-                tx.save_operation(op)
         if done:
             return self._all_back(now)
         if guest is None:
             return self._step_s
+        # The hook runs before the intent of the start is saved: the guest is asked to start only
+        # once the owner's program has said that it may.
+        delay = self._hook_gate(now, HookMoment.BEFORE_START, guest.vmid)
+        if delay is not None:
+            return delay
+        with self._store.tx() as tx:
+            op = _intend(op, _starting(guest.vmid), tx.now)
+            tx.save_operation(op)
         vmid, kind = guest.vmid, guest.type
         return self._ask(op, _starting(vmid), lambda: self._pve.start_guest(vmid, kind),
                          refused=lambda why: self._start_refused(op, why))
@@ -1589,7 +1694,10 @@ class Engine:
                     self._drill_failed(tx, f'{name} came back without {self._name_of(min(missing))}.')
                 else:
                     self._drill_round_passed(tx, op)
-        return self._step_s
+        # The wake is decided; what follows it cannot fail it. One after-wake hook runs in this tick,
+        # the rest in the ticks of the awake host.
+        delay = self._hook_gate(now, HookMoment.AFTER_WAKE)
+        return self._step_s if delay is None else delay
 
     def _missing(self, tx: Tx, op: Operation, view: HostView,
                  patience_s: float | None) -> tuple[tuple[int, ...], tuple[int, ...]]:

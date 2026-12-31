@@ -14,7 +14,7 @@ from unittest import mock
 
 from hostnap import config, holds
 from hostnap.config import Config, ConfigProblems, FileFacts, Problem
-from hostnap.model import BadConfig, Kind, Phase, Role
+from hostnap.model import BadConfig, HookMoment, Kind, Phase, Role
 from hostnap.store import Operation, Store
 
 EXAMPLES = Path(__file__).parent.parent / 'examples'
@@ -363,6 +363,59 @@ class WrongValues(Case):
         self.assertIn('square brackets', found[0].hint)
         self.assert_refused(HOST + '[host.power]\ndriver = "wol"\nmac = "00:00:5E:00:53:01"\n'
                             'presumed_off = true\nbroadcast = "2001:db8::1"\n', 'host.power.broadcast')
+
+
+class Hooks(Case):
+    def hook(self, moment='before-stop', name='gate', *, guest=None, timeout=None,
+             command='/usr/local/bin/my-hook'):
+        lines = ['[[host.hook]]', f'moment = "{moment}"', f'name = "{name}"', f'command = ["{command}"]']
+        if guest is not None:
+            lines.append(f'guest = {guest}')
+        if timeout is not None:
+            lines.append(f'timeout = "{timeout}"')
+        return '\n'.join(lines) + '\n'
+
+    def test_a_hook_is_read_with_its_defaults(self) -> None:
+        found = config.parse(BASE + self.hook()).host.hooks[0]
+        self.assertIs(found.moment, HookMoment.BEFORE_STOP)
+        self.assertEqual(found.name, 'gate')
+        self.assertEqual(found.command, ('/usr/local/bin/my-hook',))
+        self.assertEqual(found.timeout_s, 20.0)
+        self.assertIsNone(found.guest)
+
+    def test_hook_settings_are_validated_and_named(self) -> None:
+        # The moment must be one of the four.
+        self.assert_refused(BASE + self.hook(moment='whenever'), 'host.hook[1].moment')
+        # A guest belongs to a moment that is about one guest.
+        self.assert_refused(BASE + GUEST + self.hook(moment='before-drain', guest=4001),
+                            'host.hook[1].guest')
+        self.assert_refused(BASE + GUEST + self.hook(moment='after-wake', guest=4001),
+                            'host.hook[1].guest')
+        # A guest that is named must be described, as with a check.
+        self.assert_refused(BASE + self.hook(guest=4999), 'host.hook[1].guest')
+        self.assertEqual(refused(BASE + GUEST + self.hook(guest=4001)), ())
+        # The same name twice would tell one hook's failure as the other's, in the alerts and on
+        # the fault ledger. The name must be unique, whatever the moment and guest.
+        two = BASE + GUEST + '[[host.guest]]\nvmid = 4101\n'
+        self.assert_refused(BASE + GUEST + self.hook(guest=4001) + self.hook(guest=4001),
+                            'host.hook[2].name')
+        self.assert_refused(two + self.hook(guest=4001) + self.hook(guest=4101),
+                            'host.hook[2].name')
+        self.assert_refused(two + self.hook(moment='before-drain') + self.hook(guest=4001),
+                            'host.hook[2].name')
+        self.assertEqual(refused(two + self.hook(guest=4001, name='a')
+                                 + self.hook(guest=4001, name='b')), ())
+        # The time limit is from one second to five minutes; the ends are allowed.
+        for value in ('0.5s', '6m', '1h', 'true'):
+            with self.subTest(value):
+                self.assert_refused(BASE + self.hook(timeout=value), 'host.hook[1].timeout')
+        for value in ('1s', '5m', '20s'):
+            with self.subTest(value):
+                self.assertEqual(refused(BASE + self.hook(timeout=value)), ())
+
+    def test_a_hook_must_name_its_program_by_a_full_path(self) -> None:
+        self.assert_refused(BASE + self.hook(command='my-hook'), 'host.hook[1].command')
+        self.assert_refused(BASE + self.hook(command='-x'), 'host.hook[1].command')
 
 
 class Everything(Case):

@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from hostnap import holds
+from hostnap.fronts import Fronts
 from hostnap.fronts.limits import Limits
 from hostnap.fronts.relay import connect, tcp_is_ready
 from hostnap.fronts.service import State
@@ -32,6 +33,34 @@ def echo(sock: socket.socket, service: FakeService) -> None:
     if data:
         service.received.append(data)
         sock.sendall(b'.bye')
+
+
+class AcceptQueue(FrontCase):
+    def test_a_burst_connects_before_the_front_accepts_any_of_it(self) -> None:
+        front = self.tcp(self.service())
+        fronts = Fronts([front], self.host, self.store, self.clock, self.starter, self._nudge,
+                        limits=self.limits)
+        self.addCleanup(fronts.stop)
+        [listener] = fronts.listeners
+        # Bind the real socket and leave the accepting thread off until the burst is queued.
+        [server] = listener._bind()
+        self.addCleanup(server.close)
+        peers = set()
+        for _ in range(64):
+            try:
+                client = socket.create_connection(server.getsockname(), timeout=2)
+            except OSError as error:
+                self.fail(f'Only {len(peers)} of 64 connections queued: {error}')
+            self.addCleanup(client.close)
+            peers.add(client.getsockname())
+
+        server.settimeout(2)
+        accepted = set()
+        for _ in range(64):
+            client, address = server.accept()
+            client.close()
+            accepted.add(address)
+        self.assertEqual(accepted, peers)
 
 
 class WhileTheHostSleeps(FrontCase):

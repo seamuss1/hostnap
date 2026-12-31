@@ -60,6 +60,15 @@ class Sleeping(EngineTest):
         self.assertEqual(len(self.asked(lab, 'host.on')), 1)
         self.assertEqual(set(lab.causes()) - set(CAUSES), set())
 
+    def test_host_shutdown_follows_the_last_guest_stop(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].shutdown_s = 175.0
+        lab.until(Phase.ASLEEP)
+        [shutdown] = self.asked(lab, 'host.shutdown')
+        for vmid in (4001, 4101):
+            [stopped] = lab.world.entries('guest.stopped', f'guest:{vmid}')
+            self.assertGreaterEqual(shutdown.at, stopped.at)
+
     def test_the_other_way_to_ask_for_the_shutdown_is_the_bmc(self) -> None:
         lab = self.asleep(config(power='driver = "ipmi"\naddress = "192.0.2.21"\nuser = "hostnap"\n'
                                        'password_file = "/etc/hostnap/bmc"\nsoft_off = "bmc"'))
@@ -348,6 +357,22 @@ class Cancelling(EngineTest):
         self.assertEqual([one for one in lab.causes() if one in ('asleep', 'wake-started')],
                          ['asleep', 'wake-started'])
 
+    def test_demand_during_a_drain_restarts_the_full_idle_interval(self) -> None:
+        lab = self.lab(config(idle='20m', role='ignore'))
+        lab.until(Phase.DRAINING)
+        lab.run(MINUTE, lambda: not lab.world.guests[4001].running)
+        self.assertFalse(lab.world.guests[4001].running)
+        demand = lab.demand()
+        lab.until(Phase.RESTORING)
+        lab.tx(lambda tx: holds.withdraw(tx, demand.demand.id))
+        lab.until(Phase.AWAKE)
+        restored_at = lab.world.now
+        lab.run(20 * MINUTE - 1)
+        self.assertEqual(lab.phase, Phase.AWAKE)
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+        lab.until(Phase.DRAINING, 2 * MINUTE)
+        self.assertGreaterEqual(lab.world.now - restored_at, 20 * MINUTE)
+
     def test_a_job_that_interrupts_leaves_the_idle_time_but_not_at_once(self) -> None:
         lab = self.lab(config(idle='20m'))
         lab.until(Phase.DRAINING)
@@ -393,6 +418,23 @@ class Cancelling(EngineTest):
         lab.world._guest_process(lab.world.guests[4001])     # without a task that would show it as well
         self.assert_restored(lab)
         self.assertIn('media (4001) was started', lab.events('drain-cancelled')[0].text)
+
+    def test_a_restart_hidden_in_the_cluster_broadcast_cancels_the_drain(self) -> None:
+        lab = self.lab()
+        world = lab.world
+        world.guests[4101].shutdown_s = 100.0
+        lab.until(Phase.DRAINING)
+        self.assertTrue(lab.run(2 * MINUTE, lambda: 'nas' in lab.engine.snapshot.step))
+        self.assertFalse(world.guests[4001].running)
+        self.assertTrue(world.guests[4101].running)
+        broadcast = world.broadcasts['titan']
+        self.assertEqual([broadcast.guests[vmid].status for vmid in (4001, 4101)],
+                         ['stopped', 'running'])
+        world._guest_process(world.guests[4001])
+        lab.until(Phase.RESTORING, 9.0)
+        self.assertIs(world.broadcasts['titan'], broadcast)
+        self.assertIn('media (4001) was started', lab.events('drain-cancelled')[0].text)
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
 
     def test_what_a_guest_does_while_it_shuts_down_is_not_use(self) -> None:
         lab = self.lab()
@@ -569,6 +611,18 @@ class Failing(EngineTest):
         lab.until(Phase.AWAKE)
         lab.until(Phase.DRAINING)
         self.assertLess(lab.world.now - failed, 14 * MINUTE)
+
+    def test_a_guest_has_its_shutdown_time_and_margin_after_the_api_returns(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4101].ignores_shutdown = True
+        lab.until(Phase.DRAINING)
+        self.assertTrue(lab.run(2 * MINUTE, lambda: lab.op.step == 'stop:4101'))
+        [asked] = lab.world.entries('guest.shutdown', 'guest:4101', actor=Actor.CONTROLLER)
+        self.assertGreaterEqual(lab.op.deadline - asked.at, 180 + 30)
+        lab.run(179)
+        self.assertEqual(lab.phase, Phase.DRAINING)
+        self.assertEqual(self.asked(lab, 'host.shutdown'), [])
+        lab.until(Phase.RESTORING, MINUTE)
 
     def test_a_guest_that_ignores_the_shutdown_is_named_and_the_pauses_grow(self) -> None:
         lab = self.lab()

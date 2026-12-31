@@ -112,6 +112,15 @@ class Case(unittest.TestCase):
 
 
 class Requests(Case):
+    def test_default_and_overridden_timeouts_reach_the_transport(self) -> None:
+        for settings, expected in (({}, 10.0), ({'timeout_s': 7.0}, 7.0)):
+            with self.subTest(settings=settings):
+                api = Api(standalone())
+                subject = PveClient('titan', [Endpoint('titan', api)], TOKEN, FakeClock(), **settings)
+                subject.booted_at()
+                subject.booted_at(offline=True)
+                self.assertEqual([call[3] for call in api.calls], [expected, 5.0])
+
     def test_the_token_goes_into_the_header_and_nowhere_else(self) -> None:
         api = Api(standalone())
         subject = client(api)

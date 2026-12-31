@@ -633,6 +633,12 @@ class DuringADrain(ClaimsCase):
 
 
 class Preparing(ClaimsCase):
+    def test_a_stopped_guest_does_not_hold_its_card(self) -> None:
+        self.assertFalse(self.world.guests[TRAINING].running)
+        claim = self.acquire('card1')
+        self.run_until(claim, 'granted')
+        self.assertEqual((self.asked('shutdown'), self.asked('start')), ([], []))
+
     def test_a_free_card_is_granted_and_nothing_is_touched(self) -> None:
         claim = self.acquire('card1')
         self.run_until(claim, 'granted', 5)

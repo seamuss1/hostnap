@@ -118,6 +118,7 @@ class IpmiTest(unittest.TestCase):
         self.reads(Power.ON)
         self.tool.on = False
         self.reads(Power.OFF)
+        self.assertEqual(self.tool.verbs(), ['status', 'status'])
 
     def test_a_warning_on_stderr_does_not_spoil_a_good_answer(self) -> None:
         self.tool.answer['status'] = Finished(0, 'Chassis Power is on\n', 'some harmless warning')
@@ -346,10 +347,11 @@ class RedfishTest(unittest.TestCase):
 
     def test_links_are_used_as_written_and_found_once(self) -> None:
         self.reads(Power.ON)
-        self.reads(Power.ON)
-        self.assertEqual([path for _, path, _, _ in self.bmc.requests],
-                         ['/redfish/v1/', '/redfish/v1/Systems', '/redfish/v1/Systems/Self/',
-                          '/redfish/v1/Systems/Self/'])
+        self.bmc.state = 'Off'
+        self.reads(Power.OFF)
+        self.assertEqual([(method, path) for method, path, _, _ in self.bmc.requests],
+                         [('GET', '/redfish/v1/'), ('GET', '/redfish/v1/Systems'),
+                          ('GET', '/redfish/v1/Systems/Self/'), ('GET', '/redfish/v1/Systems/Self/')])
 
     def test_a_renamed_system_is_found_again(self) -> None:
         self.reads(Power.ON)

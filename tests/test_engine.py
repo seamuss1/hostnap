@@ -8,9 +8,12 @@ from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from typing import Any
+from unittest import mock
 
 from hostnap import holds
 from hostnap.engine import report
+from hostnap.fronts import Fronts, State
+from hostnap.fronts.listener import RelayListener
 from hostnap.model import Blocker, HookMoment, Kind, Mode, Phase, Refused
 from hostnap.ports import Finished
 from hostnap.sim.crash import Cut, Outage, When
@@ -996,6 +999,36 @@ class Waking(EngineTest):
         lab.demand()
         lab.until(Phase.AWAKE)
         lab.settled()       # with the guest that ran before the drain
+
+    def test_a_failed_host_wake_is_reported_to_the_front_without_touching_its_guest(self) -> None:
+        lab = self.asleep(config(more='''
+[[front]]
+kind = "tcp"
+name = "desktop"
+guest = 4002
+listen = "192.0.2.5:3389"
+target = "192.0.2.43:3389"
+allow = ["192.0.2.0/24"]
+'''))
+        pve = lab.engine._pve
+        fronts = Fronts(lab.config.fronts, lab.config.host, lab.store, lab.clock, pve, lambda: None)
+        [listener] = fronts.listeners
+        assert isinstance(listener, RelayListener)
+        lab.world.bmc.reachable = False
+        self.assertTrue(listener.service.ask('a client waits'))
+        transport = type(lab.process.ports.pve)
+        with (mock.patch.object(lab.engine, '_parts', (*lab.engine._parts, fronts)),
+              mock.patch.object(transport, 'request', autospec=True,
+                                side_effect=transport.request) as request):
+            self.assertTrue(lab.run(20 * MINUTE, lambda: bool(lab.events('wake-failed'))))
+        self.assertFalse(lab.world.guests[4002].running)
+        calls = [call.args[1:3] for call in request.call_args_list]
+        self.assertIn(('GET', '/api2/json/nodes/titan/status'), calls)
+        self.assertEqual([(method, path) for method, path in calls
+                          if '/qemu' in path or '/lxc' in path], [])
+        view = listener.service.view()
+        self.assertIs(view.state, State.FAILED)
+        self.assertIn('the BMC did not open an IPMI session', view.text)
 
     def test_after_failed_attempts_the_status_says_everything_once(self) -> None:
         lab = self.asleep()

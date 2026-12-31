@@ -713,6 +713,17 @@ class PanelTest(unittest.TestCase):
             self.panel.read(self.api())
         self.assertEqual((self.bmc.reads, self.meter.reads), (0, 0))
 
+    def test_each_bmc_refresh_reads_the_device_without_power_commands(self) -> None:
+        self.panel.refresh('bmc')
+        self.sees(ON, 'source_on')
+        self.bmc.says = (OFF, '')
+        self.clock.pass_(5)
+        self.panel.refresh('bmc')
+        [reading] = self.panel.read().readings
+        self.assertIs(reading.power, OFF)
+        self.assertEqual(self.bmc.reads, 2)
+        self.assertEqual(self.bmc.asked, [])
+
     def test_a_slow_bmc_holds_up_nobody_else(self) -> None:
         asked, release = threading.Event(), threading.Event()
         answer = self.bmc.read

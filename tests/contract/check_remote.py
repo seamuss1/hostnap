@@ -162,13 +162,15 @@ class Scenarios:
         self.somebody_uses_it_later(at, run, 'timeout')
 
     def service_is_stopped_by_somebody(self, at: Machine) -> None:
-        """systemd calls that a success, unless the service is a oneshot."""
-        service = at.service(Work(30), kind='exec')
-        run = at.start(service)
-        at.wait(1)
-        at.somebody_stops(service)
-        at.settle(run)
-        at.see(run, ENDED, 'unfinished')
+        """systemd calls that a success, unless the service is a oneshot. It is none of its own failures
+        either way."""
+        for kind in ('exec', 'oneshot'):
+            service = at.service(Work(30), kind=kind)
+            run = at.start(service)
+            at.wait(1)
+            at.somebody_stops(service)
+            at.settle(run)
+            at.see(run, ENDED, 'unfinished')
 
     def service_is_skipped(self, at: Machine) -> None:
         run = at.start(at.service(Work(1), possible=False))

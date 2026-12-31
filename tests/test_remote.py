@@ -389,7 +389,8 @@ case "$1 $2 $3" in
     "show --value --property=Result") echo "$RESULT" ;;
     "show --value --property=ExecMainCode") echo "$CODE" ;;
     "reset-failed "*) echo inactive > state ;;
-    "start --wait "*) grep -q failed state && exit 1    # also if it is skipped
+    "start --wait "*) [ -n "$THEN" ] && { echo "$AFTER" > id; echo "$THEN" > state; exit "$STATUS"; }
+         grep -q failed state && exit 1    # also if it is skipped
          echo "$AFTER" > id; exit "$STATUS" ;;
     *) exit 99 ;;
 esac
@@ -397,8 +398,9 @@ esac
 
     def judge(self, *, state: str = 'inactive', before: str = '', after: str = '', status: int = 0,
               service: str = 'job.service', race: bool = False, result: str = 'success',
-              code: str = '1') -> tuple[int, list[str]]:
-        """With ``race`` somebody else starts the service after our first question."""
+              code: str = '1', then: str = '') -> tuple[int, list[str]]:
+        """With ``race`` somebody else starts the service after our first question. ``then`` is the state
+        of the service after the run."""
         ssh = FakeSsh()
         host(ssh).start_service('a1', service, **LIMITS)
         words = shlex.split(ssh.scripts[0])
@@ -415,7 +417,7 @@ esac
             done = subprocess.run(
                 ['sh', '-c', command[2].replace('$$', '$')], cwd=folder, timeout=10,    # as systemd does
                 env={'PATH': f'{folder}:/usr/bin:/bin', 'AFTER': after, 'STATUS': str(status),
-                     'RESULT': result, 'CODE': code})
+                     'RESULT': result, 'CODE': code, 'THEN': then})
             return done.returncode, Path(folder, 'calls').read_text().splitlines()
 
     def test_a_new_run_that_ended_well_is_a_success(self) -> None:
@@ -454,6 +456,16 @@ esac
     def test_a_failure_keeps_its_exit_status(self) -> None:
         for status in (1, 5):
             self.assertEqual(status, self.judge(after='bbbb', status=status)[0])
+            self.assertEqual(status, self.judge(after='bbbb', status=status, then='failed')[0])
+
+    def test_a_run_that_a_signal_ended_did_not_fail_by_itself(self) -> None:
+        for code in ('2', '3'):
+            self.assertEqual(83, self.judge(after='bbbb', status=1, code=code, then='failed')[0])
+        for state, code in (('activating', '2'), ('failed', '0')):  # systemd tries again; it never began
+            with self.subTest(state=state, code=code):
+                self.assertEqual(1, self.judge(after='bbbb', status=1, code=code, then=state)[0])
+        self.assertEqual(1, self.judge(before='aaaa', after='aaaa', status=1, code='2', then='failed')[0],
+                         'an old run')
 
 
 class StopAndCleanUp(unittest.TestCase):

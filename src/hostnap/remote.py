@@ -342,7 +342,8 @@ def _start_and_judge(service: str) -> str:
     """A shell script that starts a service, waits for it, and fails unless a run of it began and
     ended well. ``systemctl`` calls it a success as well when a condition was not met, the service was
     active already, or somebody stopped a service that is not ``Type=oneshot``. So the script asks:
-    a run has a new invocation id, and its main process ended with an exit status. ``ExecCondition=``
+    a run has a new invocation id, and its main process ended with an exit status. A failed run whose
+    main process a signal ended is told apart from one that failed by itself. ``ExecCondition=``
     also gives a new id when it says no, and then has a result of its own.
 
     The id is read before the state, so a run that somebody else begins between the two shows in the
@@ -360,11 +361,16 @@ def _start_and_judge(service: str) -> str:
         f'state={shown("ActiveState")}',
         f'[ "$state" = failed ] && systemctl reset-failed {name}',
         f'[ "$state" = inactive ] || [ "$state" = failed ] || exit {_BUSY}',
-        f'systemctl start --wait {name} || exit',
+        f'systemctl start --wait {name}; ended=$?',
         f'after={shown("InvocationID")}',
+        f'state={shown("ActiveState")}',
+        f'code={shown("ExecMainCode")}',
+        # What a signal ended was stopped, cut off or too slow, and did not fail by itself.
+        f'[ "$ended" = 0 ] || [ "$after" = "$before" ] || [ "$state" != failed ] || [ "$code" = 0 ] || '
+        f'[ "$code" = {_CLD_EXITED} ] || exit {_UNFINISHED}',
+        '[ "$ended" = 0 ] || exit "$ended"',
         f'[ -n "$after" ] && [ "$after" != "$before" ] || exit {_SKIPPED}',
         f'result={shown("Result")}',
-        f'code={shown("ExecMainCode")}',
         f'[ "$result" != exec-condition ] || exit {_SKIPPED}',
         f'[ "$result $code" = "success {_CLD_EXITED}" ] || exit {_UNFINISHED}'])
 

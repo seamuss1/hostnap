@@ -37,7 +37,8 @@ the entry is taken out.
 - `systemctl stop` on a unit that is only kept for its result also ends a child that was left behind.
 - `systemctl start --wait` ends with 0 for a service that did not do its work: if `ExecCondition=` said no
   (`Result=exec-condition`, and a new invocation id), and if somebody stopped a service that is not a
-  oneshot (`Result=success`, but `ExecMainCode=2`). So hostnap asks how the main process ended.
+  oneshot (`Result=success`, but `ExecMainCode=2`). It ends with 1 for a oneshot that somebody stopped,
+  as for one that failed by itself, and only `ExecMainCode` tells the two apart. So hostnap asks how the main process ended.
 - Our unit can fail while the service works on, and a later run of the service may be somebody else's.
   `InactiveExitTimestampMonotonic` of the service and `ExecMainExitTimestampMonotonic` of our unit tell
   the two apart. If systemd itself tries again (`Restart=on-failure`), `NRestarts` is not 0.

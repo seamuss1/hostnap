@@ -77,7 +77,8 @@ def only_hostnap_starts_guests(lab: Lab) -> None:
 def kept_its_journal(lab: Lab, since: int) -> None:
     """After a power cut hostnap goes on with what it was doing. One that has lost its journal finds a
     host in some state and begins anew, which looks nearly the same from outside."""
-    found = [event['text'] for event in lab.events('awake', 'external-on', 'external-off', after=since)
+    found = [event['text'] for event in lab.events('awake', 'external-on', 'external-off', 'unexpected-off',
+                                                 after=since)
              if not event['detail'].get('source')]
     lab.expect('hostnap always knew what it had done with titan itself', not found, found)
 

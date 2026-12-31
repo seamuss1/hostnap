@@ -12,8 +12,9 @@ from typing import Any
 from hostnap import holds
 from hostnap.alerts import HEADLINES, LASTING, Alerts, heartbeat
 from hostnap.engine import NextWake
-from hostnap.model import Blocker, Kind, Phase, Unavailable
+from hostnap.model import Blocker, Kind, Phase, Power, Unavailable
 from hostnap.sim.controller import SimClock
+from hostnap.sim.truth import Actor
 from hostnap.sim.world import PERSON, World
 from hostnap.store import CAUSES, DAY_S, Severity, Store
 from tests.test_engine_support import Lab, config
@@ -309,6 +310,43 @@ class WithTheEngine(unittest.TestCase):
         for looked_at, told in ((1000.0, '1000.0'), (None, '0')):    # it ticks, and every tick fails
             self.assertIn(f'hostnap_last_tick_timestamp_seconds {told}\n',
                           heartbeat(replace(seen, looked_at=looked_at)))
+
+    def test_planned_sleep_needs_a_successful_off_check_after_the_shutdown(self) -> None:
+        lab = Lab()
+        self.addCleanup(lab.close)
+        lab.until(Phase.ASLEEP)
+        lab.run(MINUTE)
+        seen = lab.engine.snapshot
+        self.assertIn('hostnap_asleep_on_purpose 1\n', heartbeat(seen))
+        for changes in (
+                {'power': Power.ON}, {'power': Power.UNKNOWN}, {'last_asleep': None},
+                {'last_asleep': seen.since - 1}, {'looked_at': None}, {'looked_at': seen.since - 1},
+                {'at': seen.since - 1, 'looked_at': seen.since - 1}):
+            with self.subTest(changes=changes):
+                self.assertIn('hostnap_asleep_on_purpose 0\n', heartbeat(replace(seen, **changes)))
+
+    def test_an_unexpected_off_alert_leaves_an_existing_guest_failure_open(self) -> None:
+        lab = Lab(config(idle='30m'))
+        self.addCleanup(lab.close)
+        lab.until(Phase.AWAKE)
+        self.assertTrue(lab.run(5 * MINUTE, lambda: lab.world.host_ready))
+        lab.world.guests[4001].onboot = False
+        lab.until(Phase.ASLEEP, HOUR)
+        lab.world.faults.add('pve POST */qemu/4001/status/start', 'status', times=None)
+        lab.demand()
+        lab.until(Phase.AWAKE, HOUR)
+        mailbox = Mailbox()
+        alerts = Alerts(lab.store, mailbox, 'titan')
+        alerts.deliver()
+        self.assertIn('guest:4001', [one.key for one in alerts.open()])
+        sleeps = len(lab.events('asleep'))
+        lab.world.request_shutdown(Actor.OUTSIDER, 'button')
+        lab.until(Phase.ASLEEP, 5 * MINUTE)
+        alerts.deliver()
+        self.assertIn('titan: switched off unexpectedly', mailbox.subjects)
+        self.assertIn('guest:4001', [one.key for one in alerts.open()])
+        self.assertEqual(len(lab.events('asleep')), sleeps)
+        self.assertIn('hostnap_asleep_on_purpose 0\n', heartbeat(lab.engine.snapshot))
 
 
 if __name__ == '__main__':

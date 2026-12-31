@@ -210,7 +210,7 @@ class Scenario:
         those who miss something."""
         told = {*self.lab.alerts()} - {*self.alerts, *self.may_be_told}
         assert not told, f'{told}\n{self.lab.describe()}'
-        assert not self.lab.events('external-off', 'external-on'), self.lab.describe()
+        assert not self.lab.events('external-off', 'unexpected-off', 'external-on'), self.lab.describe()
 
     def expect_recovery(self) -> None:
         if self.case is None:

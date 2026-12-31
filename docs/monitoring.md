@@ -91,6 +91,7 @@ come twice, and none is lost.
 | `hook-failed` | a program of yours failed | Your hook ended badly; the text says which one and at which moment. |
 | `fault-tolerated` | something is broken | It has lasted for an hour and no longer keeps the host on. |
 | `power-unknown` | on or off is not known | hostnap switches nothing off meanwhile. |
+| `unexpected-off` | switched off unexpectedly | hostnap found that a host it was managing went off without its shutdown request. |
 | `tick-failed` | hostnap itself has a problem | Please report it if it comes back. |
 | `drill-failed` | the drill failed | The text says at which step. |
 | `wake-budget` | was woken too often today | Automatic wakes are used up; people can still wake it. |
@@ -122,8 +123,8 @@ The service also reports to systemd, which starts it again if it hangs.
 ## Tell your monitor that the silence is planned
 
 `hostnap_asleep_on_purpose` is 1 while the host sleeps because hostnap wanted it to. Believe it only
-while hostnap is alive and can look: the time stamp must be fresh. It stands still if a look fails. As a
-rule for Prometheus:
+while hostnap is alive and can look. It is 0 when the latest check fails. The time stamp of the last
+successful check must also be fresh. As a rule for Prometheus:
 
 ```yaml
 groups:
@@ -135,6 +136,7 @@ groups:
           unless on() (
             hostnap_asleep_on_purpose == 1
             and time() - hostnap_last_tick_timestamp_seconds < 180
+            and hostnap_last_tick_timestamp_seconds <= time()
           )
         for: 15m
         annotations:

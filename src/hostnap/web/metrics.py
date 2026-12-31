@@ -63,7 +63,8 @@ def metrics(status: Status, snapshot: Snapshot) -> str:
         *_metric('front_up', 'Whether a wake front is listening.',
                  [({'front': one.name}, one.ok) for one in status.fronts]),
     ]
-    return heartbeat(snapshot, len(status.alerts)) + '\n'.join(lines) + '\n'
+    current = status.ticking and status.host == snapshot.host and snapshot.at <= status.now
+    return heartbeat(snapshot, len(status.alerts), current=current) + '\n'.join(lines) + '\n'
 
 
 def _value(value: float | None) -> list[_Sample]:

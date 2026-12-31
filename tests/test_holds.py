@@ -606,6 +606,17 @@ class Pause(HoldsCase):
         self.assertEqual(self.keys(), [f'lease:{lease.id}'])
         self.assertEqual(self.causes().count('resumed'), 1)
 
+    def test_expiring_and_releasing_leases_preserve_an_existing_pause(self) -> None:
+        pause = self.do(holds.pause, 'alice', 'maintenance', None).lease
+        self.do(holds.acquire, 'alice', 'first task', 600)
+        self.clock.advance(600)
+        self.do(holds.tidy)
+        self.assertEqual(self.do(holds.live_leases), (pause,))
+        second = self.do(holds.acquire, 'alice', 'second task', 600)
+        self.do(holds.release, second.id)
+        self.assertEqual(self.do(holds.live_leases), (pause,))
+        self.assertEqual(self.keys(), ['pause'])
+
     def test_a_new_pause_replaces_the_old_one(self) -> None:
         self.do(holds.pause, 'alice', 'new fan', None)
         self.do(holds.pause, 'bob', 'test', 600)

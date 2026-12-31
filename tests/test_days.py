@@ -227,6 +227,20 @@ class Ordinary(Days):
         self.ordinary_night(lab, 2)
         self.assertEqual(lab.alerts(), [])
 
+    def test_new_backup_work_interrupts_the_drain_after_a_window(self) -> None:
+        lab = self.lab()
+        lab.run_to(self.at(2.5, 1))
+        lab.until(lambda: any(one.result == 'ok' for one in lab.app.backup.history()), WINDOW_S)
+        lab.until(Phase.DRAINING, HOUR)
+        shutdowns = lab.asked('host.shutdown')
+        task = lab.world.start_backup((MEDIA,), 'backup1', PERSON)
+        lab.until(Phase.RESTORING, MINUTE)
+        self.assertIn('backup', lab.events('drain-cancelled')[-1].text)
+        self.assertEqual(lab.asked('host.shutdown'), shutdowns)
+        lab.until(lambda: not task.running, 20 * MINUTE)
+        self.falls_asleep(lab, HOUR)
+        self.assertEqual(lab.asked('host.shutdown'), shutdowns + 1)
+
     def test_background_traffic_that_never_ends_is_shown_with_a_limit_that_fits(self) -> None:
         lab = self.lab(armed=False)
         lab.world.set_traffic(MEDIA, 50_000)        # in each direction, all day long
@@ -720,6 +734,8 @@ class Reports(Days):
         self.assertEqual([round(one.off_s + one.on_s + one.unlogged_s) for one in hours],
                          [16 * HOUR, 24 * HOUR, 8 * HOUR],
                          'the split is at the local midnight, not at the UTC one')
+        self.assertEqual([(one.off_s, one.on_s, one.unlogged_s) for one in hours[1:]],
+                         [(24 * HOUR, 0, 0), (8 * HOUR, 0, 0)])
 
     def test_a_day_across_a_dst_change_keeps_its_real_length(self) -> None:
         """Berlin falls back one hour on 25 October 2026: that day has 25 of them, and the report
@@ -732,6 +748,7 @@ class Reports(Days):
         hours = self.hours(lab, begin)
         self.assertEqual([(one.day, round(one.off_s + one.on_s + one.unlogged_s)) for one in hours],
                          [('2026-10-24', 12 * HOUR), ('2026-10-25', 25 * HOUR), ('2026-10-26', 12 * HOUR)])
+        self.assertEqual((hours[1].off_s, hours[1].on_s, hours[1].unlogged_s), (25 * HOUR, 0, 0))
 
     def test_a_silence_is_unlogged_not_guessed(self) -> None:
         """hostnapd that did not run leaves the time it missed unlogged: it is not counted as off
@@ -745,6 +762,11 @@ class Reports(Days):
         gap = sum(one.unlogged_s for one in found) - quiet
         self.assertGreaterEqual(gap, 10 * MINUTE - 1, 'the whole silence is unlogged, to the second')
         self.assertLess(gap, 12 * MINUTE, 'and only the silence: the ticks around it are logged')
+        with lab.app.store.read() as tx:
+            summary = report(tx, START)
+        self.assertAlmostEqual(summary.until - summary.since - sum(summary.seconds.values()),
+                               sum(one.unlogged_s for one in found)
+                               - summary.seconds.get(Phase.UNKNOWN, 0.0), delta=0.05)
         self.assertAlmostEqual(sum(one.off_s + one.on_s + one.unlogged_s for one in found),
                                lab.world.now - START, delta=0.05,
                                msg='the days still tile the whole window')

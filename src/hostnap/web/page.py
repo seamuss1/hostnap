@@ -161,6 +161,10 @@ def _asleep(status: Status, zone: tzinfo | None) -> tuple[str, str]:
     host = status.host
     if status.last_failure:
         return f'{host} is off, and the last attempt to wake it failed', sentence(status.last_failure)
+    if status.cause == 'external':
+        return f'{host} switched off unexpectedly', status.power.text
+    if status.cause == 'found':
+        return f'hostnap found {host} switched off', status.power.text
     if status.demands:          # the engine has not looked since
         return f'{host} is asleep, and is about to be woken', who_asked(status)[0]
     label = ' hostnap takes it for off because it is silent; nothing can measure that here.' \
@@ -311,7 +315,7 @@ def _mode(status: Status) -> _Html:
 def _mood(status: Status) -> str:
     """Which colour and lamp the page has. Always also said in words."""
     if not status.ticking or status.phase is Phase.UNKNOWN or status.problem \
-            or (status.phase is Phase.ASLEEP and status.last_failure):
+            or (status.phase is Phase.ASLEEP and (status.last_failure or status.cause == 'external')):
         return 'trouble'
     if status.phase is Phase.ASLEEP:
         return 'asleep'
@@ -393,7 +397,8 @@ def _facts(status: Status, zone: tzinfo | None) -> _Html:
     power = {Power.ON: 'On', Power.OFF: 'Off', Power.UNKNOWN: 'Not known'}[status.power.state]
     if status.power.watts is not None:
         power += f', {status.power.watts:.0f} W'
-    asleep = 'Off since' if status.last_failure or drilling(status) else 'Asleep since'
+    asleep = 'Off since' if status.last_failure or status.cause in ('external', 'found') \
+        or drilling(status) else 'Asleep since'
     since = {Phase.AWAKE: 'On since', Phase.ASLEEP: asleep}.get(status.phase, 'Like this since')
     facts: list[tuple[str, object]] = [('Power', power), (since, _time(status.since, status.now, zone))]
     if status.next_wake is not None:

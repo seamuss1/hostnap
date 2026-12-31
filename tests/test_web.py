@@ -201,6 +201,14 @@ class HeadlineTest(unittest.TestCase):
             last_failure='It did not answer',
         )
 
+    def test_unexpected_off_has_its_own_headline(self) -> None:
+        one = status(phase=Phase.ASLEEP, cause='external',
+                     power=PowerStatus(Power.OFF, 'The BMC says it is off.', '', None, (), ()))
+        self.assertEqual(headline(one, UTC), 'titan switched off unexpectedly. The BMC says it is off.')
+        shown = show(one).text
+        self.assertIn('Off since', shown)
+        self.assertNotIn('Asleep since', shown)
+
     def test_a_drill_wakes_the_host_again_and_not_the_next_schedule(self) -> None:
         soon = WakeTime(NOW + 9.5 * 3600, 'schedule:morning')
         for phase, state, words in (
@@ -639,8 +647,17 @@ class MetricsTest(unittest.TestCase):
             ),
             fronts=(FrontLine('films', 'http', (), False, 'x', None, '', 0, 0, {}, ''),),
         )
-        self.text = metrics(self.status, snapshot(NOW, phase=Phase.ASLEEP, cause='idle'))
+        self.sleeping = snapshot(NOW, phase=Phase.ASLEEP, cause='idle', power=Power.OFF,
+                                 since=self.status.last_asleep, last_asleep=self.status.last_asleep)
+        self.text = metrics(self.status, self.sleeping)
         self.values = dict(line.rsplit(' ', 1) for line in self.text.splitlines() if not line.startswith('#'))
+
+    def test_a_stale_or_other_hosts_sleep_cannot_suppress_an_alert(self) -> None:
+        self.assertIn('hostnap_asleep_on_purpose 1\n', self.text)
+        for one in (replace(self.status, host='atlas'), replace(self.status, ticking=False),
+                    replace(self.status, now=NOW - 1)):
+            with self.subTest(host=one.host, ticking=one.ticking, now=one.now):
+                self.assertIn('hostnap_asleep_on_purpose 0\n', metrics(one, self.sleeping))
 
     def test_the_names_are_a_promise(self) -> None:
         """Alarms are built on them: add new ones here, never rename or remove one."""

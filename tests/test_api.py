@@ -1535,6 +1535,7 @@ class LookingTest(ServerCase):
 
     def test_the_report_adds_up_holds_without_their_ids(self) -> None:
         with self.lab.store.tx() as tx:
+            tx.execute('INSERT INTO runs (began, last) VALUES (?, ?)', tx.now - 1000, tx.now)
             for at, key in ((0, 'lease:l-1'), (100, 'traffic:4001'), (300, 'lease:l-2')):
                 tx.execute(
                     'INSERT INTO samples (at, state, reason_key) VALUES (?, ?, ?)',

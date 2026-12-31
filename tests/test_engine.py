@@ -751,7 +751,8 @@ class SwitchingOff(EngineTest):
                     # Where nothing shows that it is off, it may be switched on without a word about that.
                     if not (somebody_asks and power == WOL):
                         lab.until(Phase.ASLEEP)
-                    self.assertEqual(lab.events('external-off') + lab.events('drain-cancelled')
+                    self.assertEqual(lab.events('external-off') + lab.events('unexpected-off')
+                                     + lab.events('drain-cancelled')
                                      + lab.events('drain-failed'), [])
                     self.assertEqual(self.asked(lab, 'guest.start'), [])
                     if somebody_asks:
@@ -890,6 +891,33 @@ class Waking(EngineTest):
         lab.tx(lambda tx: holds.pause(tx, 'me'))
         lab.run(DAY_S)
         self.assertEqual((self.asked(lab, 'host.on'), lab.phase), ([], Phase.ASLEEP))
+
+    def test_a_demand_for_an_awake_host_makes_no_power_on_call(self) -> None:
+        lab = self.lab()
+        lab.until(Phase.AWAKE)
+        asked = lab.demand()
+        lab.run(MINUTE)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
+        self.assertFalse(any(one.argv[-3:] == ('chassis', 'power', 'on')
+                             for one in lab.simulation.runner.started))
+        self.assertEqual(lab.events('wake-started'), [])
+
+    def test_a_cold_wake_starts_no_guest_before_the_host_is_ready(self) -> None:
+        lab = self.lab()
+        lab.world.guests[4001].onboot = False
+        lab.until(Phase.ASLEEP)
+        lab.world.host.join_s = 4 * MINUTE
+        asked = lab.demand()
+        lab.run(4 * MINUTE, lambda: lab.world.host.api_up)
+        lab.run(MINUTE)
+        self.assertIs(lab.phase, Phase.WAKING)
+        self.assertFalse(lab.world.host_ready)
+        self.assertEqual(len(self.asked(lab, 'host.on')), 1)
+        self.assertEqual(self.asked(lab, 'guest.start'), [])
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'waiting')
+        lab.until(Phase.AWAKE)
+        self.assertEqual([one.subject for one in self.asked(lab, 'guest.start')], ['guest:4001'])
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
 
     def test_power_on_is_repeated_until_the_host_has_power_and_not_after(self) -> None:
         lab = self.asleep()
@@ -1177,7 +1205,7 @@ allow = ["192.0.2.0/24"]
         lab.settled()
         lab.world.request_shutdown(Actor.OUTSIDER, 'button')
         lab.until(Phase.ASLEEP, 5 * MINUTE)
-        self.assertEqual((len(lab.events('external-off')), len(lab.events('asleep'))), (1, 1))
+        self.assertEqual((len(lab.events('unexpected-off')), len(lab.events('asleep'))), (1, 1))
         lab.run(HOUR)
         self.assertEqual(self.asked(lab, 'host.on'), [])
 

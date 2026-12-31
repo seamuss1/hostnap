@@ -235,10 +235,10 @@ class _Virtual:
 def report(tx: Tx, since: float) -> Report:
     seconds: dict[str, float] = {}
     awake_for: dict[str, float] = {}
-    samples = tx.samples(since)
-    ends = [*(sample.at for sample in samples[1:]), tx.now]
-    for sample, end in zip(samples, ends, strict=False):     # without a sample there is still one end
-        lasted = max(0.0, end - max(sample.at, since))
+    for start, end, sample in _sample_spans(tx, since):
+        if sample is None:
+            continue
+        lasted = end - start
         seconds[sample.state] = seconds.get(sample.state, 0.0) + lasted
         if sample.state == Phase.AWAKE:
             awake_for[sample.reason_key] = awake_for.get(sample.reason_key, 0.0) + lasted
@@ -259,40 +259,10 @@ def day_hours(tx: Tx, since: float, zone: tzinfo | None) -> tuple[DayHours, ...]
     than ``MAX_GAP_S``: the notes are written once a minute, and whoever answers this is the daemon
     itself. ``zone`` None is the zone of this machine. The view only reads: nothing it says changes
     the store."""
-    now = tx.now
-    if now <= since:
-        return ()
-    samples = [one for one in tx.samples(since) if one.at <= now]     # a stamp in the future is no proof
-    logged: list[tuple[float, float]] = []
-    for run in tx.runs(since):
-        last = now if 0 <= now - run.last <= MAX_GAP_S else run.last
-        start, end = max(run.began, since), min(last, now)
-        if end > start:
-            if logged and start <= logged[-1][1]:
-                logged[-1] = (logged[-1][0], max(end, logged[-1][1]))
-            else:
-                logged.append((start, end))
-
-    # The stretches of one state or none that tile [since, now]: a run cut by the samples in force,
-    # and the time between two runs left unlogged.
-    points = sorted({since, now, *(start for start, _ in logged), *(end for _, end in logged),
-                     *(sample.at for sample in samples)})
-    spans: list[tuple[float, float, Sample | None]] = []
-    cursor, li, si = since, 0, 0
-    for point in points:
-        if point <= cursor:
-            continue
-        while li < len(logged) and logged[li][1] <= cursor:
-            li += 1
-        while si < len(samples) and samples[si].at <= cursor:
-            si += 1
-        covered = li < len(logged) and logged[li][0] <= cursor
-        spans.append((cursor, point, samples[si - 1] if si and covered else None))
-        cursor = point
-
+    spans = _sample_spans(tx, since)
     found: list[DayHours] = []
     index = 0
-    for day, first, last in split_by_day(since, now, zone):
+    for day, first, last in split_by_day(since, tx.now, zone):
         off = on = unlogged = 0.0
         reasons: dict[str, float] = {}
         while index < len(spans) and spans[index][1] <= first:
@@ -311,6 +281,39 @@ def day_hours(tx: Tx, since: float, zone: tzinfo | None) -> tuple[DayHours, ...]
         found.append(DayHours(day.isoformat(), round(off, 2), round(on, 2), round(unlogged, 2),
                               {key: round(seconds, 2) for key, seconds in reasons.items()}))
     return tuple(found)
+
+
+def _sample_spans(tx: Tx, since: float) -> list[tuple[float, float, Sample | None]]:
+    """Tile the report window with samples inside daemon runs and gaps between runs."""
+    now = tx.now
+    if now <= since:
+        return []
+    samples = sorted((one for one in tx.samples(since) if one.at <= now), key=lambda one: one.at)
+    logged: list[tuple[float, float]] = []
+    for run in tx.runs(since):
+        last = now if 0 <= now - run.last <= MAX_GAP_S else run.last
+        start, end = max(run.began, since), min(last, now)
+        if end > start:
+            if logged and start <= logged[-1][1]:
+                logged[-1] = (logged[-1][0], max(end, logged[-1][1]))
+            else:
+                logged.append((start, end))
+
+    points = sorted({since, now, *(start for start, _ in logged), *(end for _, end in logged),
+                     *(sample.at for sample in samples)})
+    spans: list[tuple[float, float, Sample | None]] = []
+    cursor, li, si = since, 0, 0
+    for point in points:
+        if point <= cursor:
+            continue
+        while li < len(logged) and logged[li][1] <= cursor:
+            li += 1
+        while si < len(samples) and samples[si].at <= cursor:
+            si += 1
+        covered = li < len(logged) and logged[li][0] <= cursor
+        spans.append((cursor, point, samples[si - 1] if si and covered else None))
+        cursor = point
+    return spans
 
 
 def drilled(store: Store, panel: PowerPanel) -> bool:
@@ -1517,7 +1520,7 @@ class Engine:
                                       deadline=None, attempts=0, last_error='', drill=False,
                                       sent=_without_power(op.sent), intents=_without_power(op.intents)))
             self._forget_virtual_sleep(tx, f'{name} was switched off.')
-            tx.event('external-off', f'{name} is off, and hostnap did not switch it off.')
+            tx.event('unexpected-off', f'{name} is off, and hostnap did not switch it off.')
             if op.drill:
                 self._drill_failed(tx, f'{name} went off by itself.')
             self._answer_for(tx, op, 'cancelled', f'{name} went off by itself.')

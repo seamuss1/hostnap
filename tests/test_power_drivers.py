@@ -135,6 +135,35 @@ class IpmiTest(unittest.TestCase):
         self.tool.answer['status'] = Finished(1, 'Chassis Power is off', 'odd')
         self.reads(Power.UNKNOWN, 'tool_failed')
 
+    def test_unrecognized_status_refuses_soft_shutdown(self) -> None:
+        self.tool.answer['status'] = Finished(0, 'Unexpected status', '')
+        with self.assertRaises(Unavailable):
+            self.driver.soft_off()
+        self.assertEqual(self.tool.verbs(), ['status'])
+
+    def test_a_failed_shutdown_command_is_tried_once_and_its_output_stays_private(self) -> None:
+        self.tool.answer['soft'] = Finished(1, f'stdout {SECRET}', f'stderr {SECRET}')
+        with self.assertRaises(Unavailable) as caught:
+            self.driver.soft_off()
+        self.assertEqual(self.tool.verbs(), ['status', 'soft'])
+        self.assertNotIn(SECRET, f'{caught.exception!r} {caught.exception.hint}')
+
+    def test_timed_out_power_commands_have_no_fallback(self) -> None:
+        for verb, operation, expected in (('on', self.driver.turn_on, ['on']),
+                                          ('soft', self.driver.soft_off, ['status', 'soft'])):
+            with self.subTest(verb=verb):
+                self.tool.runs.clear()
+                self.tool.answer[verb] = Finished(None, SECRET, SECRET)
+                with self.assertRaises(Unavailable) as caught:
+                    operation()
+                self.assertEqual(caught.exception.code, 'timeout')
+                self.assertNotIn(SECRET, f'{caught.exception!r} {caught.exception.hint}')
+                self.assertEqual(self.tool.verbs(), expected)
+                for argv, _ in self.tool.runs:
+                    self.assertEqual(argv[argv.index('-I') + 1], 'lanplus')
+                    self.assertEqual(argv[argv.index('-C') + 1], '17')
+                    self.assertNotIn(SECRET, ' '.join(argv))
+
     def test_failures_have_a_cause(self) -> None:
         cases = {
             'Error: Unable to establish IPMI v2 / RMCP+ session': 'session_refused',

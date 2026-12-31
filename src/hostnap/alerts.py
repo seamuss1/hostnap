@@ -18,7 +18,7 @@ from contextlib import suppress
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any
 
-from .model import HostnapError, Phase
+from .model import HostnapError, Phase, Power
 from .ports import Notifier
 from .store import DAY_S, Event, Severity, Store, Tx
 
@@ -49,6 +49,7 @@ HEADLINES = {
     'hook-failed': 'a program of yours failed',
     'fault-tolerated': 'something is broken',
     'power-unknown': 'on or off is not known',
+    'unexpected-off': 'switched off unexpectedly',
     'tick-failed': 'hostnap itself has a problem',
     'drill-failed': 'the drill failed',
     'wake-budget': 'was woken too often today',
@@ -277,13 +278,15 @@ def _over(event: Event, episode: Mapping[str, Any]) -> str:
     return event.text if event.cause == 'fault-cleared' else f'{event.text} Before: {episode["text"]}'
 
 
-def heartbeat(snapshot: Snapshot, open_alerts: int = 0) -> str:
+def heartbeat(snapshot: Snapshot, open_alerts: int = 0, *, current: bool = True) -> str:
     """For a monitor outside, in the text format of Prometheus. A dead hostnap cannot raise an alarm,
     so let the monitor do it when ``hostnap_last_tick_timestamp_seconds`` is older than some minutes.
     While that is fresh and ``hostnap_asleep_on_purpose`` is 1, the silence of the host is planned."""
-    # After a wake that failed the silence is no longer what anybody planned.
-    planned = snapshot.phase is Phase.ASLEEP and snapshot.cause not in ('external', 'found') \
-        and not snapshot.last_failure
+    # The off observation and the completed shutdown belong to the same asleep phase.
+    planned = current and snapshot.phase is Phase.ASLEEP and snapshot.power is Power.OFF \
+        and snapshot.cause not in ('external', 'found') and not snapshot.last_failure \
+        and snapshot.last_asleep == snapshot.since and snapshot.looked_at == snapshot.at \
+        and snapshot.since <= snapshot.at
     values = [
         # A tick that failed saw nothing, so it must not keep an alarm quiet.
         ('last_tick_timestamp_seconds', 'When hostnap last looked at the host.', snapshot.looked_at or 0),

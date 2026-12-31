@@ -36,6 +36,10 @@ class Observing(ModesTest):
         lab.run(6 * HOUR)
         self.assertEqual(self.touched(lab), [])
         self.assertEqual((lab.phase, lab.engine.snapshot.mode), (Phase.AWAKE, Mode.OBSERVE))
+        self.assertTrue(lab.engine.snapshot.ready)
+        self.assertFalse(drilled(lab.store, lab.process.panel))
+        with self.assertRaisesRegex(Refused, 'only after a drill has passed'):
+            lab.engine.arm('alice')
         self.assertEqual((len(lab.events('would-sleep')), lab.events('would-wake')), (1, []))
         self.assertIsNotNone(lab.engine.snapshot.virtual_sleep)
         self.assertEqual(lab.events('awake-long'), [], 'it would have slept')
@@ -196,7 +200,7 @@ class Arming(ModesTest):
         causes = lab.causes()
         woke = max(index for index, cause in enumerate(causes) if cause in ('external-on', 'wake-started'))
         after = causes[woke:]
-        self.assertEqual(after[-1], 'external-off', 'the last power-off was not hostnap\'s')
+        self.assertEqual(after[-1], 'unexpected-off', 'the last power-off was not hostnap\'s')
         self.assertNotIn('asleep', after, 'no completed shutdown since the wake: not a planned sleep')
 
 

@@ -211,6 +211,8 @@ host may go to sleep under it. Run `hostnap backup run nightly database` instead
 Give a `verify` command if you can. It runs after the backup and ends with 0 only if the backup is
 good, for example because the newest archive can be read. Without it, "made" means only that the
 program ended without an error, and hostnap adds "but only its exit code says so" to it.
+If a database backup must leave its worker connections closed, make `verify` query the database
+independently and fail if any of those connections are still active.
 
 ## Order and time
 

@@ -84,6 +84,7 @@ CAUSES: dict[str, Severity] = {
     'awake': Severity.INFO,
     'external-on': Severity.INFO,
     'external-off': Severity.NOTICE,
+    'unexpected-off': Severity.ALERT,
     'not-joined': Severity.ALERT,
     'guest-started': Severity.INFO,
     'guest-start-failed': Severity.ALERT,

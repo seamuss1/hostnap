@@ -183,6 +183,12 @@ class PanelTest(unittest.TestCase):
         self.clock.pass_(31)
         self.sees(UNKNOWN, 'network_unread', answer)
 
+    def test_an_api_answer_from_the_future_counts_for_nothing(self) -> None:
+        self.sees(ON, 'api', ApiAnswer(self.clock.now() + 0.5, self.booted_at))     # only a rounding
+        for ahead_s in (1.5, 3600, float('inf'), float('nan')):
+            with self.subTest(ahead_s=ahead_s):
+                self.sees(UNKNOWN, 'network_unread', ApiAnswer(self.clock.now() + ahead_s, self.booted_at))
+
     # Off
 
     def test_off_needs_a_proven_source_and_silence_twice_ten_seconds_apart(self) -> None:
@@ -695,6 +701,13 @@ class PanelTest(unittest.TestCase):
         self.network.answers_ping = True
         self.panel.refresh()
         self.sees(ON, 'network_answers', shutdown_accepted_at=accepted)
+
+    def test_a_shutdown_in_the_future_presumes_nothing(self) -> None:
+        self.panel = self.build(driver=FakeWol(self.clock, 'wol'), meter=None, presumed_off=True)
+        self.network.answers_ping = False
+        self.look(times=61)
+        self.sees(OFF, 'presumed_off', shutdown_accepted_at=self.clock.now() - 200)
+        self.sees(UNKNOWN, 'confirming', shutdown_accepted_at=self.clock.now() + 200)
 
     def test_presumed_off_is_only_for_hosts_nobody_can_read_and_only_if_wanted(self) -> None:
         self.network.answers_ping = False

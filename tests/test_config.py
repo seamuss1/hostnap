@@ -893,6 +893,12 @@ class Fronts(Case):
         self.assert_refused(BASE + front % 'a' + front % 'b', 'front[2].macs')
         self.assertEqual(refused(BASE + front % 'a' + front % 'b' + 'ports = [7]\n'), ())
 
+    def test_a_front_for_magic_packets_listens_on_port_9(self) -> None:
+        front, = config.parse(BASE + '[[front]]\nkind = "wol"\nname = "magic"\nallow = ["192.0.2.0/24"]\n'
+                                     'macs = ["00:00:5E:00:53:01"]\n').fronts
+        assert isinstance(front, config.WolFront)
+        self.assertEqual(front.ports, (9,))
+
     CARD = '[[host.gpu]]\nname = "card0"\npci = "03:00"\nguests = [4001]\n'
 
     def test_a_front_can_claim_a_card_for_its_guest(self) -> None:

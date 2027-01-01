@@ -146,6 +146,11 @@ class Body:
             data = self._step(data, found)
         return bytes(found)
 
+    @property
+    def between_chunks(self) -> bool:
+        """The last chunk came whole and another one is due, so a chunk of our own fits in here."""
+        return self._chunked and not self.done and self._step == self._size_line and not self._line
+
     def _size_line(self, data: bytes, found: bytearray) -> bytes:
         line, data = self._take_line(data)
         if line is not None:
@@ -316,6 +321,13 @@ class AnswerHead:
         return _head(first.decode('latin-1'), kept)
 
 
+def error_event(text: str) -> bytes:
+    """The end of an event stream that failed: one error event, and then the ``[DONE]`` that many
+    programs wait for. The empty line in front ends an event that was cut."""
+    error = json.dumps({'error': {'message': text, 'type': 'upstream_error'}})
+    return f'\n\ndata: {error}\n\ndata: [DONE]\n\n'.encode()
+
+
 class _Writes(Protocol):
     """What an EventStream writes to: a connection that carries a stream."""
 
@@ -346,8 +358,7 @@ class EventStream:
         self._write(f': {" ".join(text.split())}\n\n'.encode())    # one line, whatever the text is
 
     def failure(self, text: str) -> None:
-        error = json.dumps({'error': {'message': text}})
-        self._write(f'data: {error}\n\n'.encode())
+        self._write(error_event(text))
 
     def _write(self, data: bytes) -> None:
         self._client.settimeout(self._timeout)

@@ -102,7 +102,10 @@ says `"stream": true`, gets its answer head at once: a 200 of type `text/event-s
 host wakes, the front writes a comment into the stream every 15 seconds, so an idle connection is
 not cut and one stream goes on. When the service is up, the request is sent on once and the
 service's own stream is copied into it. A wake that fails, or a service that dies mid-stream, ends
-it with one error event, `data: {"error": {"message": ...}}`, and never with a second status line.
+it with one error event, `data: {"error": {"message": ..., "type": "upstream_error"}}`, then
+`data: [DONE]`, and never with a second status line. An event stream that the front only passes on ends
+in the same way when the service dies, in both modes. Every other answer that breaks off is cut, so that
+nobody takes it for a whole one.
 
 `ready_path` is what hostnap asks to see whether the service is up. Choose something that costs the
 service little.
@@ -374,13 +377,13 @@ Programs on a network knock again and again. So wakes by fronts have two limits:
 `[host.wake]`). When the last one is used up, you get an alert. People are not limited: `hostnap wake`,
 the button on the page, schedules and backups always work.
 
-To see who wakes your host: `hostnap events --cause wake-started --limit 50`.
-
-## What keeps the host on
 After the host went to sleep because nobody used it, a program that still polls a front can wake it
 again at once. `quiet` in `[host.wake]`, such as `quiet = "10m"`, holds back all automatic wakes for that
 long after such a sleep. It is off unless you set it. People are not held back.
 
+To see who wakes your host: `hostnap events --cause wake-started --limit 50`.
+
+## What keeps the host on
 
 While the host is on, a front also tells hostnap that somebody uses it: every page that is opened,
 every remote desktop or SSH connection, every open WebSocket of the service, and every upload or stream

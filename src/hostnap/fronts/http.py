@@ -34,6 +34,7 @@ from .message import (
     Request,
     as_chunk,
     check_login,
+    error_event,
     parse_request,
     request_for_service,
 )
@@ -223,9 +224,7 @@ class HttpListener(RelayListener):
                 end_softly(visit.client, self._clock, self._limits.parting_s)
             elif outcome is not Outcome.CLIENT_GONE:
                 self.service.doubt()
-                what = ('did not answer in time' if outcome is Outcome.SILENT
-                        else 'closed the stream in the middle')
-                self._say_end(visit, stream, f'The service {what}.')
+                self._say_end(visit, stream, _why_cut(outcome))
             return True
 
     def _ask(self, visit: Visit, request: Request) -> bool:
@@ -269,7 +268,7 @@ class HttpListener(RelayListener):
             visit.is_work = is_work(request)
             exchange = Exchange(visit.client, service, self._clock, raw=False,
                                 patience=lambda: self._patience(exchange))
-            answer = AnswerHead(may_switch=request.websocket)
+            answer = _PassedAnswer(may_switch=request.websocket)
             head = request_for_service(request, visit.peer, self._rules,
                                        held=None if held is None else len(held))
             if held is not None:
@@ -328,10 +327,15 @@ class HttpListener(RelayListener):
             return self._raw_patience(exchange)
         return self._limits.answer_s if exchange.up.over else self._limits.body_s
 
-    def _end(self, visit: Visit, request: Request, exchange: Exchange, answer: AnswerHead,
+    def _end(self, visit: Visit, request: Request, exchange: Exchange, answer: _PassedAnswer,
              outcome: Outcome) -> None:
         if answer.complete:
-            if outcome is Outcome.DONE:
+            if (outcome is not Outcome.CLIENT_GONE and request.method != 'HEAD'
+                    and not exchange.down.pending and (last := answer.last_words(outcome))):
+                visit.client.settimeout(self._limits.parting_s)
+                visit.client.sendall(last)
+                end_softly(visit.client, self._clock, self._limits.parting_s)
+            elif outcome is Outcome.DONE:
                 end_softly(visit.client, self._clock, self._limits.parting_s)
             else:
                 abort(visit.client)      # never let a cut-off answer look like a whole one
@@ -410,6 +414,56 @@ def _wants_stream(request: Request, body: bytes) -> bool:
     return isinstance(found, dict) and found.get('stream') is True
 
 
+def _why_cut(outcome: Outcome) -> str:
+    return 'The service ' + ('did not answer in time.' if outcome is Outcome.SILENT
+                             else 'closed the stream in the middle.')
+
+
+def _fields(head: bytes) -> dict[bytes, bytes]:
+    return {name.strip().lower(): value.strip().lower() for name, _, value in
+            (line.partition(b':') for line in head.split(b'\r\n')[1:])}
+
+
+class _PassedAnswer(AnswerHead):
+    """An answer that is passed on as it comes. If it is an event stream, this follows how it is
+    framed, so that a stream the service breaks off can still end with a sentence."""
+
+    def __init__(self, *, may_switch: bool) -> None:
+        super().__init__(may_switch=may_switch)
+        self._head = b''
+        self._is_stream = False
+        self._chunks: Body | None = None        # None: the stream ends when the service closes
+
+    def feed(self, data: bytes) -> bytes:
+        was = self.complete
+        out = super().feed(data)
+        if self._chunks is not None and self.complete:
+            try:
+                self._chunks.feed(out if was else out[len(self._head):])
+            except BadRequest:
+                self._is_stream = False         # passed on all the same, but nothing is put behind it
+        return out
+
+    def last_words(self, outcome: Outcome) -> bytes:
+        """What to put behind a stream that was cut, or nothing: if it is no stream, if it came to its
+        end, or if the cut is inside a chunk, where no more words fit."""
+        if not self._is_stream:
+            return b''
+        said = error_event(_why_cut(outcome))
+        if self._chunks is not None:
+            return as_chunk(said, last=True) if self._chunks.between_chunks else b''
+        return b'' if outcome is Outcome.DONE else said
+
+    def _clean(self, head: bytes) -> bytes:
+        self._head = super()._clean(head)
+        fields = _fields(self._head)
+        self._is_stream = (self.status == 200 and not fields.keys() & {b'content-length', b'content-encoding'}
+                           and fields.get(b'content-type', b'').startswith(b'text/event-stream'))
+        if self._is_stream and b'transfer-encoding' in fields:
+            self._chunks = Body(None)
+        return self._head
+
+
 class _StopRelay(Exception):
     """The service's answer is not the stream the client asked for: the relay stops here, and the
     error event says why."""
@@ -453,8 +507,7 @@ class _StreamAnswer(AnswerHead):
 
     def _clean(self, head: bytes) -> bytes:
         self._head = super()._clean(head)
-        fields = {name.strip().lower(): value.strip().lower() for name, _, value in
-                  (line.partition(b':') for line in self._head.split(b'\r\n')[1:])}
+        fields = _fields(self._head)
         if b'chunked' in fields.get(b'transfer-encoding', b''):
             self._body = Body(None)
         elif fields.get(b'content-length', b'').isdigit():

@@ -16,6 +16,7 @@ from unittest import mock
 
 from hostnap import holds
 from hostnap.fronts import HeaderRules, State
+from hostnap.fronts.message import Body, as_chunk
 from hostnap.model import Phase
 from hostnap.store import StoreBusy
 from tests.test_fronts_support import QUICK, FakeService, FrontCase, read_all, read_request, until
@@ -149,7 +150,6 @@ class WhileTheHostSleeps(HttpCase):
         self.assertEqual(self.fronts.status()[0].ignored, {'refused': 2})
         self.assertEqual(self.waiting(), 0)
 
-    def test_when_nothing_can_be_recorded_the_client_is_told(self) -> None:
     def test_the_quiet_time_after_an_idle_sleep_holds_for_pages_but_not_for_the_button(self) -> None:
         self.host = replace(self.host, wake=replace(self.host.wake, quiet_s=600.0))
         with self.store.tx() as tx:
@@ -175,6 +175,7 @@ class WhileTheHostSleeps(HttpCase):
         self.assertEqual((seen['state'], seen['text']), ('waking', 'titan is on. The service is starting.'))
         self.assertIn(seen['elapsed_s'], range(60, 71))
 
+    def test_when_nothing_can_be_recorded_the_client_is_told(self) -> None:
         self.front(self.http(self.service()))
         with mock.patch.object(holds, 'demand', side_effect=StoreBusy('locked')):
             status, _, body = self.ask('GET /', *PAGE)
@@ -466,6 +467,82 @@ class WhileTheServiceIsUp(HttpCase):
         sock.sendall(b'no chunk\r\n')
         with self.assertRaises(ConnectionResetError):          # and no second answer inside the first
             self.assertEqual(sock.recv(1000), b'')
+
+
+class AnswersThatBreakOff(HttpCase):
+    """The service dies in the middle of an answer that is passed on."""
+    phase = Phase.AWAKE
+    EVENT = b'data: one\n\n'
+    CHUNKED = 'Transfer-Encoding: chunked'
+
+    def cut(self, sent: bytes, *headers: str, reset: bool = True, line: str = 'GET /x') -> tuple[bytes, bool]:
+        """The body that the client gets, and whether its connection was reset."""
+        head = '\r\n'.join(['HTTP/1.1 200 OK', *headers, '', '']).encode()
+
+        def dies(sock: socket.socket, service: FakeService) -> None:
+            if b'User-Agent: hostnap' in read_request(sock):
+                sock.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+                return
+            sock.sendall(head + sent)
+            arrived.wait(5)
+            if reset:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b'\1\0\0\0\0\0\0\0')
+
+        arrived = threading.Event()
+        self.front(self.http(self.service(dies, up=True)))
+        sock = self.send(line)
+        seen = b''
+        while not seen.endswith(b'\r\n\r\n' + sent):
+            more = sock.recv(65536)
+            self.assertTrue(more)
+            seen += more
+        arrived.set()
+        try:
+            while more := sock.recv(65536):
+                seen += more
+        except ConnectionResetError:
+            return seen.partition(b'\r\n\r\n')[2], True
+        return seen.partition(b'\r\n\r\n')[2], False
+
+    def assert_said(self, body: bytes) -> None:
+        self.assertTrue(body.startswith(self.EVENT))
+        _, error, done = [line.removeprefix(b'data: ') for line in body.splitlines() if line]
+        self.assertEqual(json.loads(error)['error'], {
+            'type': 'upstream_error', 'message': 'The service closed the stream in the middle.'})
+        self.assertEqual(done, b'[DONE]')
+
+    def test_an_event_stream_ends_with_an_error_event_and_done(self) -> None:
+        body, reset = self.cut(self.EVENT, 'Content-Type: text/event-stream; charset=utf-8')
+        self.assertFalse(reset)
+        self.assert_said(body)
+
+    def test_an_event_stream_in_chunks_stays_in_chunks_to_its_end(self) -> None:
+        for reset in (True, False):
+            with self.subTest(reset=reset):
+                raw, was_reset = self.cut(as_chunk(self.EVENT, last=False), 'Content-Type: text/event-stream',
+                                          self.CHUNKED, reset=reset)
+                self.assertFalse(was_reset)
+                body = Body(None)
+                self.assert_said(body.feed(raw))
+                self.assertTrue(body.done)
+
+    def test_nothing_is_added_where_it_could_not_be_read(self) -> None:
+        for sent, *headers in (
+                (b'<p>half', 'Content-Type: text/html'),
+                (as_chunk(b'<p>half', last=False), 'Content-Type: text/html', self.CHUNKED),
+                (b'20\r\ndata: o', 'Content-Type: text/event-stream', self.CHUNKED),
+                (self.EVENT, 'Content-Type: text/event-stream', 'Content-Length: 50'),
+                (self.EVENT, 'Content-Type: text/event-stream', 'Content-Encoding: gzip')):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.cut(sent, *headers), (sent, True))
+
+    def test_a_stream_that_came_to_its_end_is_left_alone(self) -> None:
+        for sent, *headers in ((self.EVENT,), (as_chunk(self.EVENT, last=True), self.CHUNKED)):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.cut(sent, 'Content-Type: text/event-stream', *headers, reset=False),
+                                 (sent, False))
+        self.assertEqual(self.cut(b'', 'Content-Type: text/event-stream', self.CHUNKED, reset=False,
+                                  line='HEAD /x'), (b'', False))
 
 
 class WhatIsUse(HttpCase):
@@ -867,8 +944,10 @@ class HeldStreams(HttpCase):
         self.assertTrue(head.startswith(b'HTTP/1.1 200 OK\r\n'))
         self.assertIn(b'Content-Type: text/event-stream', head)
         self.assertEqual(seen.count(b'HTTP/1.1'), 1)          # no second status line
-        said = json.loads(body.removeprefix(b'data: ').removesuffix(b'\n\n'))
+        event, done = body.strip().split(b'\n\n')
+        said = json.loads(event.removeprefix(b'data: '))
         self.assertIn('held back', said['error']['message'])
+        self.assertEqual((said['error']['type'], done), ('upstream_error', b'data: [DONE]'))
         self.assertEqual(self.fronts.status()[0].ignored, {'refused': 1})
 
     def test_a_broken_service_answer_ends_an_open_stream_with_an_error_event(self) -> None:

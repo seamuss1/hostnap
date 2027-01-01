@@ -12,6 +12,8 @@ configuration or a script needs a change, and the entry says what to do.
   The default is 0, which changes nothing.
 - A wake front says that its guest has to wait for a graphics card before anybody asks for it. Before, it
   said "asleep" although another guest held the card. A front with `claim` still offers the wake.
+- An event stream that the service breaks off ends with an error event and `data: [DONE]`, also when the
+  front only passes it on. The error event has `"type": "upstream_error"`.
 - The controller does not answer for a stopped guest whose network card it heard in the last 30 seconds.
 - The status has `refused_connections` and the metrics have `hostnap_api_refused_connections`: connections
   to the API that were turned away because too many were open.

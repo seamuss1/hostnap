@@ -289,6 +289,7 @@ class Status:
     drill: DrillStatus | None
     problem: str                    # of hostnap itself, such as a full disk
     failing: bool = False           # the last look failed, so ``looked_at`` is older than ``at``
+    refused_connections: int = 0    # to the API since its start, because too many were open
 
 
 @dataclass(frozen=True)

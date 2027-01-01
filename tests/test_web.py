@@ -625,6 +625,7 @@ class MetricsTest(unittest.TestCase):
             'backup_windows_open',
             'backup_last_success_timestamp_seconds',
             'front_up',
+            'api_refused_connections',
         }
     )
 

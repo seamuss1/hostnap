@@ -196,6 +196,7 @@ The first four are also in the file.
 | `hostnap_backup_windows_open` | open backup windows |
 | `hostnap_backup_last_success_timestamp_seconds` | when a job last succeeded completely, by `window` and `job`; 0 if not known |
 | `hostnap_front_up` | 1 while a wake front listens |
+| `hostnap_api_refused_connections` | connections to the API turned away since hostnapd started, because too many were open |
 
 To notice that backups have stopped, use
 `time() - hostnap_backup_last_success_timestamp_seconds > 2 * 86400`.

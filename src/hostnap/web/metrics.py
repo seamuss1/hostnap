@@ -62,6 +62,8 @@ def metrics(status: Status, snapshot: Snapshot) -> str:
                  [({'window': one.window, 'job': one.job}, one.at or 0) for one in status.backup.last_good]),
         *_metric('front_up', 'Whether a wake front is listening.',
                  [({'front': one.name}, one.ok) for one in status.fronts]),
+        *_metric('api_refused_connections', 'Connections to the API since its start that found no place.',
+                 _value(status.refused_connections)),
     ]
     current = status.ticking and status.host == snapshot.host and snapshot.at <= status.now
     return heartbeat(snapshot, len(status.alerts), current=current) + '\n'.join(lines) + '\n'

@@ -422,10 +422,10 @@ def is_ticking(app: AppLike) -> bool:
     return age_s <= app.config.controller.check_every_s + app.tick_limit_s
 
 
-def build_status(app: AppLike, version: str, problem: str = '',
+def build_status(app: AppLike, version: str, problem: str = '', refused: int = 0,
                  seen: Snapshot | None = None) -> Status:
-    """``problem``: of the API itself. If the database cannot be read there is still the last look of
-    the engine, and that is worth more than an error."""
+    """``problem`` and ``refused``: of the API itself. If the database cannot be read there is still the
+    last look of the engine, and that is worth more than an error."""
     seen = app.engine.snapshot if seen is None else seen
     now = app.clock.now()
     demands, leases = seen.demands, seen.leases
@@ -462,6 +462,7 @@ def build_status(app: AppLike, version: str, problem: str = '',
         demands=demands, leases=leases, claims=live, backup=backup,
         fronts=tuple(_front(one) for one in app.fronts.status()),
         answer=tuple(_answer_line(one) for one in app.answer.status()), alerts=alerts,
+        refused_connections=refused,
         virtual_sleep=virtual_sleep, last_failure=seen.last_failure, last_asleep=seen.last_asleep,
         last_awake=seen.last_awake, sleeps_today=seen.sleeps_today,
         sleep_request=None if seen.sleep_request is None else _sleep_request(seen.sleep_request),
@@ -560,11 +561,12 @@ class Api:
     """What each request does. Knows nothing about connections."""
 
     def __init__(self, app: AppLike, version: str, limits: ApiLimits,
-                 problem: Callable[[], str] = lambda: '') -> None:
+                 problem: Callable[[], str] = lambda: '', refused: Callable[[], int] = lambda: 0) -> None:
         self._app = app
         self._version = version
         self._limits = limits
         self._problem = problem
+        self._refused = refused
         self._reporting = threading.Lock()
         self._next_report = Deadline(app.clock, 0.0)
         self._testing = threading.Lock()
@@ -638,7 +640,8 @@ class Api:
             now = self._app.clock.monotonic()
             if self._status is None or not 0 <= now - self._status[0] < self._limits.status_s:
                 seen = self._app.engine.snapshot
-                self._status = now, seen, build_status(self._app, self._version, self._problem(), seen=seen)
+                self._status = now, seen, build_status(self._app, self._version, self._problem(),
+                                                       self._refused(), seen=seen)
             return self._status[1], self._status[2]
 
     def current(self) -> Status:
@@ -1013,6 +1016,7 @@ class Door:
 
     def __init__(self, clock: Clock, limits: ApiLimits, serve: Serve) -> None:
         self.problem = ''
+        self.refused = 0            # connections that found no place, since the start
         self.room = Room(limits)
         self._clock = clock
         self._limits = limits
@@ -1096,10 +1100,14 @@ class Door:
             client.close()
             return
         if not self.room.connections.take(place):
-            _turn_away(client)
+            self._refuse(client)
         elif not self._attend(client, place):
             self.room.connections.give_back(place)
-            _turn_away(client)
+            self._refuse(client)
+
+    def _refuse(self, client: socket.socket) -> None:
+        self.refused += 1
+        _turn_away(client)
 
     def _attend(self, client: socket.socket, place: Place) -> bool:
         thread = threading.Thread(target=self._visit, args=(client, place), name='api-visit', daemon=True)
@@ -1329,7 +1337,7 @@ class ApiServer:
                  limits: ApiLimits = ApiLimits()) -> None:
         self._clock = app.clock
         self._limits = limits
-        self._api = Api(app, version, limits, lambda: self.problem)
+        self._api = Api(app, version, limits, lambda: self.problem, lambda: self.refused)
         self._socket = SocketDoor(api.socket, app.clock, limits, self._serve)
         self._network = None if api.listen is None else NetworkDoor(
             api.listen, api.tokens, app.clock, limits, self._serve)
@@ -1343,6 +1351,11 @@ class ApiServer:
     def problem(self) -> str:
         """Why the HTTP address is out of service, or ''. The socket is not affected by that."""
         return '' if self._network is None else self._network.problem
+
+    @property
+    def refused(self) -> int:
+        """How many connections were turned away since the start, because too many were open."""
+        return self._socket.refused + (0 if self._network is None else self._network.refused)
 
     def start(self) -> None:
         """Raises Refused if another hostnapd is running, and BadConfig if there can be no socket. Then

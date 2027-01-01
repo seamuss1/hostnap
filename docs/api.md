@@ -226,7 +226,8 @@ Right: `read`. The whole state. `headline` is a sentence that you can show as it
     "counts": true
   },
   "problem": "",
-  "failing": false
+  "failing": false,
+  "refused_connections": 0
 }
 ```
 

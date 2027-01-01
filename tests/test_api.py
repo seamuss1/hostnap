@@ -1277,6 +1277,15 @@ class SizesTest(ServerCase):
             time.sleep(0.005)
         self.assertEqual(self.ask('GET', '/v1/status').status, 200)
 
+    def test_connections_that_find_no_place_are_counted(self) -> None:
+        for _ in range(4):
+            self.tcp()
+        self.until(lambda: self.network.room.connections._taken.total() == 4)
+        for _ in range(3):
+            self.assertEqual(hear(self.tcp()).code, 'busy')
+        self.assertEqual(self.local('GET', '/v1/status').json['refused_connections'], 3)
+        self.assertIn('hostnap_api_refused_connections 3', self.local('GET', '/metrics').body.decode())
+
     def test_a_client_that_does_not_read_is_left_behind(self) -> None:
         self.server._limits = replace(self.limits, answer_s=0.2)
         with self.lab.store.tx() as tx:
@@ -1352,6 +1361,7 @@ class LookingTest(ServerCase):
                 'drill',
                 'problem',
                 'failing',
+                'refused_connections',
             },
         )
         self.assertEqual(

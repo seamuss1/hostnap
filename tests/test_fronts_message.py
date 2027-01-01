@@ -66,6 +66,11 @@ class Parsing(unittest.TestCase):
             with self.subTest(name), self.assertRaises(BadRequest):
                 parse_request(raw)
 
+    def test_a_request_without_a_version_is_refused(self) -> None:
+        for raw in (b'GET /\r\n\r\n', b'GET / \r\n\r\n', b'GET / HTTP/0.9\r\n\r\n', b'HELLO\r\n\r\n'):
+            with self.subTest(raw), self.assertRaises(BadRequest):
+                parse_request(raw.replace(b'\r\n', b'\r\nHost: a\r\n', 1))
+
 
 class Bodies(unittest.TestCase):
     def test_nothing_behind_the_body_is_taken(self) -> None:

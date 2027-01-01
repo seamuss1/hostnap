@@ -50,6 +50,31 @@ class MagicPackets(FrontCase):
         self.assertEqual(self.demands(), [f'a magic packet for {GUEST_MAC} from 127.0.0.1'])
         self.assertEqual(self.nudges, 1)
 
+    def test_a_broadcast_is_heard(self) -> None:
+        """Most programs that wake a machine send to the broadcast address."""
+        self.front(self.wol())
+        self.sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self.sender.sendto(packet(GUEST_MAC), ('127.255.255.255', self.listener().addresses[0].port))
+        until(self.waiting)
+
+    def knock(self, phase: Phase) -> None:
+        """A packet for the guest, which wakes nothing in this phase, and the next tick."""
+        self.set_phase(phase)
+        self.front(self.wol(guest=4002))
+        self.send(packet(GUEST_MAC))
+        until(self.waiting)
+        with self.store.read() as tx:
+            self.assertEqual(tx.query('SELECT sum(wakes) FROM demands')[0][0], 0)
+        self.tick([guest(4002)])
+
+    def test_a_packet_starts_the_guest_of_a_host_that_is_on(self) -> None:
+        self.knock(Phase.AWAKE)
+        self.assertEqual(self.starter.started, [4002])
+
+    def test_a_packet_while_the_host_wakes_joins_that_wake(self) -> None:
+        self.knock(Phase.WAKING)
+        self.assertEqual(self.starter.started, [])
+
     def test_other_packets_wake_nothing_and_say_why(self) -> None:
         self.front(self.wol())
         self.send(packet(GUEST_MAC, repeats=15))

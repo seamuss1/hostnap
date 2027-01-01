@@ -12,6 +12,7 @@ from typing import Any
 from unittest import mock
 
 from hostnap import claims, holds
+from hostnap.answer import Answerer
 from hostnap.config import HookConfig, HostPort
 from hostnap.fronts import Fronts, State
 from hostnap.fronts.listener import Listener
@@ -31,6 +32,8 @@ from hostnap.model import (
 )
 from hostnap.ports import Finished
 from hostnap.store import decode, encode
+from tests.test_answer_part import answer_config, guest_entry
+from tests.test_answer_support import ADDRESS, FakeNet, Listeners
 from tests.test_fronts_support import LOOPBACK, QUICK, FrontCase, read_all, until
 
 DESKTOP, RENDER = 4002, 4003
@@ -332,6 +335,63 @@ class ARunningGuest(FrontCase):
         self.target.up()
         until(lambda: self.fronts.status()[0].state is State.READY)
         self.assertEqual(self.starter.started, [])
+
+
+class TheAddressOfAGuest(FrontCase):
+    """A start that may be under way keeps hostnap from answering for the address of the guest."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.begin()
+        self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+        self.wake()
+
+    def begin(self) -> None:
+        """A new process with the same records."""
+        self.net = FakeNet()
+        self.answerer = Answerer(answer_config(guest_entry(DESKTOP)), self.store, self.clock, self.net,
+                                 Listeners())
+        self.answerer.start(threads=False)
+        self.fronts = Fronts([self.tcp(self.service(), guest=DESKTOP, wake_on='connect')], self.host,
+                             self.store, self.clock, self.starter, self._nudge, limits=self.limits,
+                             answer=self.answerer)
+        self.fronts.start()
+        self.addCleanup(self.fronts.stop)
+
+    def minutes(self, count: int) -> None:
+        """Proxmox calls the guest stopped all the time."""
+        for _ in range(count * 60):
+            look = self.look([guest(DESKTOP)])
+            self.answerer.blockers(replace(look, view=replace(look.view, tasks=())))
+            self.fronts.blockers(look)
+            self.fronts.step(look)
+            self.answerer.tick()
+            self.clock.jump(1.0)
+
+    def test_it_is_free_after_a_restart(self) -> None:
+        self.starter.fail = Unavailable('no answer')        # the request may have arrived
+        self.minutes(1)
+        self.fronts.stop()
+        self.begin()
+        self.minutes(5)
+        self.assertEqual((self.net.adds, self.net.sent), ([], []))
+
+    def test_it_is_free_after_a_mistake_of_hostnap_and_the_start_is_tried_again(self) -> None:
+        self.starter.fail = RuntimeError('a mistake behind the request')
+        with self.assertRaises(RuntimeError):
+            self.minutes(1)
+        self.starter.fail = None
+        self.minutes(2)
+        self.assertGreaterEqual(len(self.starter.started), 2)
+        self.assertEqual((self.net.adds, self.net.sent), ([], []))
+
+    def test_without_a_start_it_is_answered_for(self) -> None:
+        self.fronts.stop()
+        with self.store.tx() as tx:
+            tx.delete(guest_key(DESKTOP))
+        self.minutes(1)
+        self.assertEqual(self.net.adds, [(ADDRESS, 8)])
 
 
 class Switch(FrontCase):

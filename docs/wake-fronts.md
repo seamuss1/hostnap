@@ -292,7 +292,8 @@ port of the address refuses connections at once.
 - While the host is proven off, that is asleep by hostnap's own account with its power off, hostnap
   answers for the host's address and for the address of every guest on it.
 - While the host is on, hostnap answers for the address of a guest that two looks in a row found
-  stopped, with no lock and no task of its own.
+  stopped, with no lock and no task of its own. With `mac` set, the guest's network card must also have
+  been silent for 30 seconds.
 - In every other case it answers for nothing: a host on its way down or up, a power state nobody can
   read, a look that is too old, observe mode.
 

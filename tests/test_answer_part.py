@@ -258,6 +258,17 @@ class TheHostAddress(AnswererCase):
         made.tick()
         self.assertEqual(self.net.sent, [])
 
+    def test_every_doubt_about_the_host_claims_nothing(self) -> None:
+        doubts = [(Phase.ASLEEP, Power.UNKNOWN), (Phase.ASLEEP, Power.ON),
+                  *((phase, power) for phase in Phase if phase is not Phase.ASLEEP for power in Power)]
+        for phase, power in doubts:
+            with self.subTest(phase=phase, power=power):
+                made = self.answerer(host_entry())
+                made.blockers(self.look(phase=phase, power=power))
+                self.probe_wait_take(made)
+                self.assertEqual(self.net.sent, [])
+                self.assertTrue(made.status()[0].problem)
+
 
 class TheGuestAddress(AnswererCase):
     def test_a_guest_address_needs_two_looks_in_a_row(self) -> None:
@@ -287,6 +298,26 @@ class TheGuestAddress(AnswererCase):
         made.blockers(look)
         made.tick()
         self.assertEqual(self.net.sent, [])
+
+    def test_a_guest_in_an_unknown_state_proves_nothing(self) -> None:
+        made = self.answerer(guest_entry())
+        for status in ('unknown', 'paused', 'suspended', ''):
+            with self.subTest(status):
+                look = self.look(guests=[self.stopped(status=status)], tasks=())
+                made.blockers(look)
+                made.blockers(look)
+                made.tick()
+                self.assertEqual(self.net.sent, [])
+
+    def test_a_guest_whose_card_was_just_heard_proves_nothing(self) -> None:
+        made = self.answerer(guest_entry())
+        self.net.incoming.append(frames.ethernet(frames.BROADCAST, OWNER, 0x86DD, b'anything'))
+        made.pump()
+        self.claim_guest(made)
+        self.assertEqual(self.net.sent, [])
+        self.clock.advance(30.0)
+        self.claim_guest(made)
+        self.assertEqual(self.net.on, {ADDRESS: 8})
 
     def test_a_task_for_the_guest_proves_nothing(self) -> None:
         made = self.answerer(guest_entry())

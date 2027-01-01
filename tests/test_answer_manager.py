@@ -6,11 +6,13 @@ from __future__ import annotations
 import inspect
 import unittest
 
+from hostnap import claims, engine
 from hostnap.answer import frames
 from hostnap.answer.manager import (
     ANNOUNCE_WAIT_S,
     CONFLICT_BACKOFF_S,
     GUEST_SCOPE,
+    HEARD_S,
     HOST_SCOPE,
     PENDING_START_S,
     PROBE_INTERVAL_S,
@@ -21,6 +23,8 @@ from hostnap.answer.manager import (
     lease_s,
     valid_lft,
 )
+from hostnap.config import WakeConfig
+from hostnap.fronts import part
 from hostnap.model import HostnapError
 from tests.test_answer_support import (
     ADDRESS,
@@ -287,6 +291,28 @@ class ThreeProbesAndATake(unittest.TestCase):
         self.assertEqual(self.net.kinds(), ['probe', 'probe'])
         lines = manager.status()
         self.assertEqual([line.address for line in lines], [ADDRESS, OTHER])
+
+    def test_each_address_is_judged_at_its_own_time(self) -> None:
+        """The work for one address takes time, and the lease of the next one may end meanwhile."""
+        class SlowNet(FakeNet):
+            def renew_address(net, address: str, valid_lft: int) -> None:
+                self.clock.advance(2.0)
+                super().renew_address(address, valid_lft)
+
+        self.net = SlowNet()
+        first, second = host_target(ADDRESS), host_target(OTHER)
+        manager = started(self.net, self.clock, first, second)
+        both = {**say(first), **say(second)}
+        for wait_s in (0.0, 1.0, 1.0, 2.0):
+            self.clock.advance(wait_s)
+            manager.tick(both)
+        self.assertEqual(set(self.net.on), {ADDRESS, OTHER})
+        self.clock.advance(lease_s(HOST_SCOPE) - 1.0)
+        notes = manager.tick(both)
+        self.assertEqual([address for address, _ in self.net.renews], [ADDRESS])
+        self.assertEqual([(note.cause, note.detail['address']) for note in notes],
+                         [('address-released', OTHER)])
+        self.assertEqual(set(self.net.on), {ADDRESS})
 
 
 class TheLease(unittest.TestCase):
@@ -727,6 +753,79 @@ class TheStartGate(unittest.TestCase):
         self.manager.hold_start(VMID)
         self.manager.tick(say(self.target))
         self.assertEqual(self.net.on, {})
+
+    def test_the_hold_is_in_place_before_the_address_is_free(self) -> None:
+        """Between the two, somebody else's look at the address could claim it again."""
+        held: list[bool] = []
+        remove = self.net.remove_address
+
+        def watched(address: str) -> None:
+            hold = self.manager._holds.get(VMID)
+            held.append(hold is not None and hold.until > self.clock.monotonic())
+            remove(address)
+
+        take_it(self.manager, self.clock, self.target)
+        self.net.remove_address = watched       # type: ignore[method-assign]
+        self.assertTrue(self.manager.release_for_start(VMID)[0])
+        self.assertEqual(held, [True])
+
+    def test_a_pending_start_outlasts_every_budget_of_the_controller(self) -> None:
+        """Whoever starts the guest may still be at it for this long. The address must not be taken
+        under a guest that boots at last."""
+        wake = WakeConfig()
+        budgets = {
+            'a wake, and the guests after it': wake.ready_timeout_s + wake.autostart_grace_s
+            + engine.START_ROUNDS * engine.START_LIMIT_S,
+            'a claim': claims.START_TRIES * claims.REPEAT_S + claims.LATE_START_S,
+            'a wake front': part.MAX_STARTS * part.START_AGAIN_S,
+        }
+        for who, budget_s in budgets.items():
+            with self.subTest(who):
+                manager = started(FakeNet(), self.clock, self.target)
+                manager.hold_start(VMID)
+                self.clock.advance(budget_s)
+                take_it(manager, self.clock, self.target)
+                self.assertEqual(manager.holds(), {})
+
+    def test_a_failed_start_does_not_end_the_rest_after_a_conflict(self) -> None:
+        take_it(self.manager, self.clock, self.target)
+        self.manager.on_arp(probe(THIRD))                    # another machine wants the address
+        self.manager.hold_start(VMID)
+        self.manager.finish_start(VMID, confirmed_failed=True)
+        sent = len(self.net.sent)
+        for _ in range(int(CONFLICT_BACKOFF_S)):
+            self.manager.tick({})                            # the proof turns away and back: it is newer
+            self.manager.tick(say(self.target))
+            self.assertEqual(len(self.net.sent), sent)
+            self.clock.advance(1.0)
+        self.manager.tick(say(self.target))
+        self.assertEqual(len(self.net.sent), sent + 1)       # the rest is over, and so is the hold
+
+
+class AGuestThatStillTalks(unittest.TestCase):
+    """Proxmox calls the guest stopped, and its network card was on the wire a moment ago."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.net = FakeNet()
+
+    def test_it_is_not_answered_for_until_its_card_is_silent(self) -> None:
+        target = guest_target()
+        manager = started(self.net, self.clock, target)
+        manager.on_mac(OWNER)
+        self.clock.advance(HEARD_S - 1.0)
+        manager.tick(say(target))
+        self.assertEqual(self.net.sent, [])
+        self.assertIn('heard a moment ago', manager.status()[0].problem)
+        self.clock.advance(1.0)
+        take_it(manager, self.clock, target)
+        self.assertEqual(self.net.on, {ADDRESS: 8})
+
+    def test_a_host_that_is_proven_off_needs_no_silence(self) -> None:
+        manager = started(self.net, self.clock, host_target())
+        manager.on_mac(OWNER)
+        manager.tick(say(host_target()))
+        self.assertEqual(self.net.kinds(), ['probe'])
 
 
 class WatchingOnly(unittest.TestCase):

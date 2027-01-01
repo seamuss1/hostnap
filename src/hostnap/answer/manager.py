@@ -7,6 +7,7 @@ code runs against a real kernel and against a simulated world. The timings are c
 
 The rules it carries, in one line each:
 - claim only on affirmative, fresh proof that the owner is off; anything else is "no";
+- a guest whose network card was heard in the last half minute is not taken for stopped;
 - three probes one second apart, wait two seconds, then take, and announce exactly once;
 - the kernel address carries a finite ``valid_lft``, so a dead daemon loses the address;
 - the lease follows the scope the claim has now, and is judged at the moment of the act;
@@ -36,6 +37,7 @@ PROBE_INTERVAL_S = 1.0
 ANNOUNCE_WAIT_S = 2.0
 CONFLICT_BACKOFF_S = 60.0
 VALID_LFT_MARGIN_S = 2       # the kernel drops the address 2 s after the lease ends
+HEARD_S = 30.0               # a guest whose card was heard this lately is not taken for stopped
 PENDING_START_S = 2400.0     # a start may take this long to show itself; longer than any budget
 HOST_LEASE_S = 25.0
 GUEST_LEASE_S = 6.0
@@ -134,6 +136,7 @@ class _Claim:
     scope: str = HOST_SCOPE
     reason: str = ''
     ok_since: float | None = None   # when the current run of affirmative verdicts began
+    heard_at: float | None = None   # when the owner's own card was last on the wire
 
 
 @dataclass
@@ -223,6 +226,9 @@ class ClaimManager:
             return self._release(claim, f'The scope changed to {scope}.')
         ok = evidence and not self._hold_blocks(claim)
         claim.ok, claim.reason = ok, verdict.reason if verdict is not None else ''
+        if ok and claim.state in (State.IDLE, State.BACKOFF) and self._heard_lately(claim, now):
+            ok = claim.ok = False
+            claim.reason = 'The network card of the guest was heard a moment ago.'
         if claim.state is State.HELD:
             return self._advance_held(claim, ok, now)
         if claim.state in (State.PROBING, State.WAITING):
@@ -238,6 +244,12 @@ class ClaimManager:
             return []
         claim.state, claim.probes = State.PROBING, 0
         return self._advance_probe(claim, now)
+
+    @staticmethod
+    def _heard_lately(claim: _Claim, now: float) -> bool:
+        """Proxmox may call a guest stopped that still talks. The host needs no such rest: its power
+        was proven off."""
+        return claim.scope == GUEST_SCOPE and claim.heard_at is not None and now - claim.heard_at < HEARD_S
 
     def _hold_blocks(self, claim: _Claim) -> bool:
         vmid = claim.target.guest
@@ -390,6 +402,7 @@ class ClaimManager:
             for target in self._targets.values():
                 if target.mac and mac == target.mac:
                     claim = self._claims[target.address]
+                    claim.heard_at = self._clock.monotonic()
                     if claim.state in (State.HELD, State.PROBING, State.WAITING):
                         notes += self._conflict(claim, f'The owner of {target.address} is on the wire.')
             return notes

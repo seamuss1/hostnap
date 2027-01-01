@@ -231,6 +231,43 @@ class Demands(HoldsCase):
         with self.refused('24 hours'):
             self.packet()
 
+    def quiet(self, phase: Phase = Phase.ASLEEP, cause: str = 'idle') -> WakeLimits:
+        """The host goes to sleep now, and this is the owner's quiet time."""
+        with self.store.tx() as tx:
+            tx.save_operation(Operation(phase=phase, cause=cause, started=tx.now))
+        return WakeLimits(cooldown_s=0, quiet_s=600)
+
+    def test_after_an_idle_sleep_only_explicit_demands_wake_for_a_while(self) -> None:
+        limits = self.quiet()
+        self.clock.advance(300)
+        with self.refused('gone to sleep.* another 300 seconds') as caught:
+            self.do(holds.demand, 'front:web', 'a page', explicit=False, limits=limits)
+        self.assertIn('hostnap wake', caught.exception.hint)
+        self.assertEqual(self.waiting(), 0)
+        asked = self.do(holds.demand, 'schedule', 'it is time', explicit=True, limits=limits)
+        self.assertEqual(asked.state, 'waiting')
+        self.do(holds.withdraw, asked.demand.id)
+        self.clock.advance(300)
+        self.assertEqual(self.do(holds.demand, 'front:web', 'a page', explicit=False, limits=limits).state,
+                         'waiting')
+
+    def test_the_quiet_time_begins_when_the_host_is_off(self) -> None:
+        limits = self.quiet(Phase.POWERING_OFF)
+        self.clock.advance(900)                             # a slow shutdown
+        with self.refused('another 600 seconds'):
+            self.do(holds.demand, 'front:web', 'a page', explicit=False, limits=limits)
+
+    def test_no_quiet_time_unless_hostnap_ended_an_idle_host(self) -> None:
+        for cause in ('external', 'found', 'request', 'drill'):
+            with self.subTest(cause):
+                limits = self.quiet(cause=cause)
+                asked = self.do(holds.demand, 'front:web', 'a page', explicit=False, limits=limits)
+                self.assertEqual(asked.state, 'waiting')
+                self.do(holds.withdraw, asked.demand.id)
+        self.quiet()                                        # and without the setting there is none
+        asked = self.do(holds.demand, 'front:web', 'a page', explicit=False, limits=WakeLimits(cooldown_s=0))
+        self.assertEqual(asked.state, 'waiting')
+
     def test_a_refusal_writes_nothing(self) -> None:
         self.use_up_budget()
         before = self.causes()

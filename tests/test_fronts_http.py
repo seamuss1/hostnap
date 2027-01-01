@@ -150,6 +150,31 @@ class WhileTheHostSleeps(HttpCase):
         self.assertEqual(self.waiting(), 0)
 
     def test_when_nothing_can_be_recorded_the_client_is_told(self) -> None:
+    def test_the_quiet_time_after_an_idle_sleep_holds_for_pages_but_not_for_the_button(self) -> None:
+        self.host = replace(self.host, wake=replace(self.host.wake, quiet_s=600.0))
+        with self.store.tx() as tx:
+            tx.save_operation(replace(tx.operation(), phase=Phase.ASLEEP, cause='idle', started=tx.now))
+        self.front(self.http(self.service()))
+        code, _, body = self.ask('GET /', *PAGE)
+        self.assertEqual((code, self.demands()), (503, []))
+        self.assertIn(b'has just gone to sleep because nobody used it', body)
+        self.assertEqual(self.ask('POST /.hostnap/wake', 'X-Hostnap: wake')[0], 202)
+        self.assertEqual(self.waiting(), 1)
+
+    def test_the_status_says_what_the_wake_is_at_and_how_long_it_takes(self) -> None:
+        self.front(self.http(self.service()))
+        self.ask('GET /', *PAGE)
+        self.clock.jump(40)
+        seen = self.status()
+        self.assertEqual((seen['state'], seen['text']),
+                         ('waking', 'titan is starting. This takes a few minutes.'))
+        self.assertIn(seen['elapsed_s'], range(40, 46))
+        self.wake()
+        self.clock.jump(20)
+        seen = self.status()
+        self.assertEqual((seen['state'], seen['text']), ('waking', 'titan is on. The service is starting.'))
+        self.assertIn(seen['elapsed_s'], range(60, 71))
+
         self.front(self.http(self.service()))
         with mock.patch.object(holds, 'demand', side_effect=StoreBusy('locked')):
             status, _, body = self.ask('GET /', *PAGE)

@@ -607,7 +607,8 @@ class Claims:
         self._visited = visited
         self._hooks = hooks
         self._answer = answer
-        self._limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)
+        self._limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day,
+                                  host.wake.quiet_s)
         self._guests_of_jobs = guests_of_jobs(backup)
         self._asked: dict[tuple[str, str], _Asked] = {}     # (claim, 'start:4001')
         self._pauses: dict[tuple[str, str], _Pause] = {}    # the same keys

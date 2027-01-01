@@ -377,6 +377,10 @@ the button on the page, schedules and backups always work.
 To see who wakes your host: `hostnap events --cause wake-started --limit 50`.
 
 ## What keeps the host on
+After the host went to sleep because nobody used it, a program that still polls a front can wake it
+again at once. `quiet` in `[host.wake]`, such as `quiet = "10m"`, holds back all automatic wakes for that
+long after such a sleep. It is off unless you set it. People are not held back.
+
 
 While the host is on, a front also tells hostnap that somebody uses it: every page that is opened,
 every remote desktop or SSH connection, every open WebSocket of the service, and every upload or stream

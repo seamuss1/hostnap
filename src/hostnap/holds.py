@@ -37,6 +37,7 @@ class WakeLimits:
     linger_s: float = 900.0       # how long the host stays on after it became ready
     cooldown_s: float = 300.0     # between the last wake, or its failure, and the next one
     automatic_per_day: int = 12
+    quiet_s: float = 0.0          # after the host went to sleep unused
 
 
 @dataclass(frozen=True)
@@ -62,8 +63,8 @@ def demand(tx: Tx, source: str, reason: str, *, explicit: bool, person: bool = F
 
     ``explicit`` means that a person asked, or the owner's schedule or backup window did: such a
     demand is never held back. Packets and connections are not explicit: they wait for the
-    cooldown and share the daily budget. Refusals raise ``Refused`` and leave no trace, so a
-    caller that may be flooded counts them itself.
+    cooldown and the quiet time after a sleep, and share the daily budget. Refusals raise
+    ``Refused`` and leave no trace, so a caller that may be flooded counts them itself.
 
     ``person`` means that somebody is asking at this moment, by hand. After a failure the host is
     then tried again at once (``asked_since``). A program that repeats its demand must not say
@@ -144,9 +145,22 @@ def _guard(tx: Tx, limits: WakeLimits) -> None:
         left = math.ceil(limits.cooldown_s - (tx.now - last))
         raise Refused(f'The host was woken a moment ago. Automatic wakes are held back for another '
                       f'{left} seconds.', hint)
+    if (left := _quiet_left(tx, limits)) > 0:
+        raise Refused(f'The host has just gone to sleep because nobody used it. Automatic wakes are held '
+                      f'back for another {math.ceil(left)} seconds.', hint)
     if _automatic_wakes(tx) >= limits.automatic_per_day:
         raise Refused(f'The host has already been woken automatically {limits.automatic_per_day} '
                       'times within 24 hours, which is the limit.', hint)
+
+
+def _quiet_left(tx: Tx, limits: WakeLimits) -> float:
+    """How much is left of the quiet time. It counts from the moment the host was off; until then it
+    is there in full. Only hostnap's own sleep of an unused host has one."""
+    operation = tx.operation()
+    if operation.phase not in _OFF or operation.cause != 'idle' or operation.started > tx.now:
+        return 0.0
+    since = tx.now - operation.started if operation.phase is Phase.ASLEEP else 0.0
+    return limits.quiet_s - since
 
 
 def budget_spent(tx: Tx, limits: WakeLimits) -> bool:

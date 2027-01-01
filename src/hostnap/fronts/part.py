@@ -87,7 +87,8 @@ class Fronts:
     def _build(self, front: FrontConfig, rules: HeaderRules) -> _Built:
         wake = self._host.wake
         desk = Desk(front.name, front.guest, self._store, self._clock, self._limits,
-                    WakeLimits(wake.linger_s, wake.cooldown_s, wake.automatic_per_day), self._nudge)
+                    WakeLimits(wake.linger_s, wake.cooldown_s, wake.automatic_per_day, wake.quiet_s),
+                    self._nudge)
         shared = (self._store, self._clock, self._limits)
         if isinstance(front, WolFront):
             power = self._host.power

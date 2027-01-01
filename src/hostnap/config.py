@@ -709,6 +709,9 @@ class WakeConfig:
     cooldown_s: float = _setting(
         _duration(0, HOUR), 'least time between two automatic wakes', unit='duration',
         default=5.0 * MINUTE)
+    quiet_s: float = _setting(
+        _duration(0, HOUR), 'after the host went to sleep unused, automatic wakes are held back this long',
+        unit='duration', default=0.0)
     automatic_per_day: int = _setting(
         _whole(1, 200), 'automatic wakes in 24 hours; people are never limited', default=12)
     catch_up_s: float = _setting(

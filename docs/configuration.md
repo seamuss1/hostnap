@@ -214,6 +214,7 @@ How wakes behave, and the wakes that come by themselves.
 | `linger` | how long a wake keeps the host on once it is ready | `15m` | 1m to 1d |
 | `autostart_grace` | time for Proxmox's own autostart before missing guests are started | `3m` | 0s to 1h |
 | `cooldown` | least time between two automatic wakes | `5m` | 0s to 1h |
+| `quiet` | after the host went to sleep unused, automatic wakes are held back this long | `0s` | 0s to 1h |
 | `automatic_per_day` | automatic wakes in 24 hours; people are never limited | `12` | 1 to 200 |
 | `catch_up` | how late a scheduled wake may still happen | `2h` | 0s to 1d |
 

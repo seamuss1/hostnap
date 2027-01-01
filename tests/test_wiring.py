@@ -327,6 +327,10 @@ allow = ["127.0.0.0/8"]
         self.assertIn(WakeLimits(120, 420, 3), self.given('BackupWindow', app.config).args)
         self.assertIn(WakeLimits(120, 420, 3), self.given('ClusterWatch', app.config).args)
 
+    def test_the_quiet_time_reaches_everybody_who_wakes_by_himself(self) -> None:
+        app = self.assemble(config(wake='quiet = "10m"'))
+        self.assertEqual((app.limits.quiet_s, app.claims._limits.quiet_s), (600, 600))
+
 
 class Simulated(Case):
     def test_the_same_wiring_runs_in_the_simulator(self) -> None:

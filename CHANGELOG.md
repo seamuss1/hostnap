@@ -8,6 +8,8 @@ configuration or a script needs a change, and the entry says what to do.
 
 - Several claims can share one guest, each with some of its cards. Before, a claim for a guest had to
   name all of its cards. The guest starts once and is asked to shut down after the last claim.
+- `quiet` in `[host.wake]` holds back automatic wakes for a time after the host went to sleep unused.
+  The default is 0, which changes nothing.
 - The controller does not answer for a stopped guest whose network card it heard in the last 30 seconds.
 - The status has `refused_connections` and the metrics have `hostnap_api_refused_connections`: connections
   to the API that were turned away because too many were open.

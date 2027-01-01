@@ -278,7 +278,8 @@ environment, and never appear in arguments, logs, events or errors.
 - A **demand** wakes the host and lasts until ready plus `linger_s` (15 min) or its expiry. It counts
   as met only by a host that is on and stays on, never by one that is just going off. One
   function, `holds.demand()`, serves CLI, API, schedule, backup and fronts, with one set of
-  guards: joining, cooldown and a budget of automatic wakes (12 a day; explicit ones exempt).
+  guards: joining, cooldown, an optional quiet time after an idle sleep, and a budget of automatic
+  wakes (12 a day). Explicit ones are exempt from all but joining.
   *Explicit* are the CLI, the API, schedules, backup windows and claims; packets and connections
   are not. Only a request that a person makes at this moment skips the pause after a failed wake.
   A machine that joins a wake which has already failed shares its failure and ends with it.

@@ -165,7 +165,8 @@ def assemble(config: Config, ports: Ports, *, state_dir: Path | None = None) -> 
 def _join(config: Config, ports: Ports, store: Store, pve: PveClient, driver: Driver,
           meter: ShellyMeter | None, ssh: RemoteHost | None, notifier: Notifier) -> App:
     host, clock = config.host, ports.clock
-    limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day)
+    limits = WakeLimits(host.wake.linger_s, host.wake.cooldown_s, host.wake.automatic_per_day,
+                        host.wake.quiet_s)
     panel = PowerPanel(driver=driver, meter=meter, network=ports.network, clock=clock, proofs=store,
                        address=host.address, ports=(host.api_port,), off_confirm_s=host.power.off_confirm_s,
                        presumed_off=host.power.presumed_off,

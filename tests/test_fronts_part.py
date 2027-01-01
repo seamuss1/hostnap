@@ -200,6 +200,25 @@ class Guests(FrontCase):
         self.assertIs(self.seen(guest(DESKTOP)), State.WAKING)
         self.assertEqual(self.starter.started, [DESKTOP])
 
+    def test_a_busy_card_shows_before_anybody_asks(self) -> None:
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.BUSY)
+        self.assertIn('Guest 4003 (render) is using the graphics card card0', self.fronts.status()[0].text)
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER)), State.ASLEEP)
+        self.assertEqual((self.starter.started, self.demands()), ([], []))
+
+    def test_a_start_that_proxmox_refuses_is_not_tried_again(self) -> None:
+        self.starter.fail = HostnapError('no space left on device')
+        self.ask()
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP)), State.FAILED)
+        self.starter.fail = None
+        for _ in range(4):
+            self.clock.jump(61)
+            self.assertIs(self.seen(guest(DESKTOP)), State.FAILED)
+        self.assertEqual(self.starter.started, [DESKTOP])
+        self.assertIn('no space left on device', self.fronts.status()[0].text)
+
     def test_a_claim_for_this_guest_is_no_obstacle(self) -> None:
         self.ask()
         self.wake()
@@ -264,6 +283,57 @@ class Guests(FrontCase):
         self.assertEqual((self.starter.started, self.fronts.status()[0].state), ([], State.WAKING))
 
 
+class ARunningGuest(FrontCase):
+    """A guest that runs is not yet a service that answers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = self.service()
+        self.front(self.tcp(self.target, guest=DESKTOP, wake_on='connect', wait_s=60.0))
+
+    def ask(self) -> None:
+        self.connect()
+        until(lambda: self.fronts.status()[0].waiting)
+
+    def seen(self, status: str) -> State | None:
+        self.tick([guest(DESKTOP, status)])
+        return self.fronts.status()[0].state
+
+    def assert_it_fails_in_the_end(self) -> None:
+        for _ in range(2):
+            self.assertIs(self.seen('running'), State.WAKING)
+            self.clock.jump(29)
+        self.clock.jump(3)
+        self.assertIs(self.seen('running'), State.FAILED)
+        self.assertEqual(self.fronts.status()[0].text,
+                         'Its guest is running, but the service does not answer.')
+        self.assert_nobody_left()
+        self.assertEqual(self.target.accepted, 0)
+
+    def test_a_guest_that_was_started_and_whose_service_stays_silent_has_failed(self) -> None:
+        self.ask()
+        self.wake()
+        self.seen('stopped')
+        self.assertEqual(self.starter.started, [DESKTOP])
+        self.assert_it_fails_in_the_end()
+
+    def test_a_guest_that_ran_already_and_whose_service_stays_silent_has_failed(self) -> None:
+        self.wake()
+        self.seen('running')
+        self.ask()
+        self.assert_it_fails_in_the_end()
+        self.assertEqual(self.starter.started, [])
+
+    def test_a_guest_that_ran_already_is_ready_only_when_its_service_answers(self) -> None:
+        self.wake()
+        self.assertIsNot(self.seen('running'), State.READY)
+        self.ask()
+        self.assertIs(self.seen('running'), State.WAKING)
+        self.target.up()
+        until(lambda: self.fronts.status()[0].state is State.READY)
+        self.assertEqual(self.starter.started, [])
+
+
 class Switch(FrontCase):
     """A front whose guest needs a graphics card that another guest holds. The front claims the
     card, so the guest does not wait for ever; the claim is the one that stops the holder and
@@ -307,6 +377,11 @@ class Switch(FrontCase):
         self.assertTrue(claim['op_id'].startswith('front-4002-'))
         self.assertEqual(self.wish()['claim'], claim['id'])
         self.assertEqual(self.starter.started, [])       # the claim starts the guest, not the front
+
+    def test_a_front_that_claims_offers_the_wake_although_the_card_is_busy(self) -> None:
+        self.want()
+        self.wake()
+        self.assertIs(self.seen(guest(DESKTOP), guest(RENDER, 'running')), State.ASLEEP)
 
     def test_the_claim_is_made_once_for_one_wish(self) -> None:
         self.want()

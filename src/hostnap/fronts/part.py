@@ -102,7 +102,8 @@ class Fronts:
         else:
             raise TypeError(f'{type(front).__name__} is not a kind of front')
         service = Service(desk, front.target, probe, front.wait_s, self._host.name, *shared,
-                          lambda: self._look, partial(self._answers_on, front.target.host))
+                          lambda: self._look, partial(self._answers_on, front.target.host),
+                          partial(self._would_wait_for, front.guest))
         listener = (HttpListener(front, service, *shared, rules) if isinstance(front, HttpFront)
                     else TcpListener(front, service, *shared))
         return _Built(front, listener, rules, desk, service)
@@ -162,6 +163,9 @@ class Fronts:
         for claim in gone:
             claim.stop()
         self._claims = tuple((one, claim) for one, claim in self._claims if one != address)
+
+    def _would_wait_for(self, vmid: int | None, tx: Tx) -> str:
+        return '' if vmid is None or self._look is None else self._starts.would_wait_for(tx, vmid, self._look)
 
     def _answers_on(self, address: str) -> bool:
         return any(one == address for one, _ in self._claims)
@@ -383,6 +387,15 @@ class _GuestStarts:
         tx.put(guest_key(vmid), {'demand': wish['demand'], 'failed': why, 'failed_at': tx.now, 'told': True})
         if not wish.get('told'):
             tx.event('guest-start-failed', f'{why} A front was asked for it.', {'guest': vmid})
+
+    def would_wait_for(self, tx: Tx, vmid: int, look: Look) -> str:
+        """What a start would wait for if somebody asked for the guest now, or ''. A card that the
+        front would claim is nothing to wait for."""
+        guest = next((one for one in look.view.guests or () if one.vmid == vmid), None)
+        if guest is None:
+            return ''
+        why, card = self._obstacle(tx, guest, look)
+        return '' if card and vmid in self._claim_times else why
 
     def _obstacle(self, tx: Tx, guest: GuestState, look: Look) -> tuple[str, bool]:
         """Why the guest cannot be started now, though it may be possible later, and whether it is

@@ -147,10 +147,13 @@ class Service:
     def __init__(self, desk: Desk, target: HostPort, probe: Callable[[], bool], wait_s: float,
                  host: str, store: Store, clock: Clock, limits: Limits,
                  look: Callable[[], Look | None],
-                 answered_here: Callable[[], bool] = lambda: False) -> None:
+                 answered_here: Callable[[], bool] = lambda: False,
+                 obstacle: Callable[[Tx], str] = lambda tx: '') -> None:
         """``answered_here``: is the address of the target on this machine now, because hostnap
-        answers for it? Then a connection to the target would reach hostnap's own listener."""
+        answers for it? Then a connection to the target would reach hostnap's own listener.
+        ``obstacle``: why the guest would have to wait if somebody asked for it now, or ''."""
         self._answered_here = answered_here
+        self._obstacle = obstacle
         self._desk = desk
         self._target = target
         self._wait_s = wait_s
@@ -313,6 +316,8 @@ class Service:
         guest = self._guest_status()
         if mine is None or mine.demand.id not in {one.id for one in holds.live_demands(tx)}:
             if guest == 'stopped':
+                if why := self._obstacle(tx):
+                    return State.BUSY, why, None, True
                 return State.ASLEEP, f'{self._host} is on, but this service is switched off.', None, True
             return State.UNAVAILABLE, f'{self._host} is on, but the service does not answer.', None, False
         since = self._answered_at if self._waiting_since is None else self._waiting_since

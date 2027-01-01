@@ -487,6 +487,10 @@ class Notifying(Case):
             self.assertEqual(sock.recv(100), b'READY=1\nSTATUS=fine')
         found.tell('nobody listens any more')
 
+    def test_without_systemd_nothing_is_sent(self) -> None:
+        with mock.patch.object(socket, 'socket', side_effect=AssertionError('a socket was opened')):
+            self.assertTrue(Systemd.from_environment({}).tell('WATCHDOG=1'))     # nothing to repeat
+
     def test_the_watchdog_of_another_process_or_none_is_not_ours(self) -> None:
         for environ in ({'WATCHDOG_USEC': '1000', 'WATCHDOG_PID': str(os.getpid() + 1)},
                         {'WATCHDOG_USEC': '0'}, {'WATCHDOG_USEC': 'soon'}, {}):
@@ -712,6 +716,54 @@ class Trouble(Case):
         threading.Thread(target=lambda: 1 // 0, name='api').start()
         self.assertEqual(running.wait(), FAILED)
         self.assertIn('The thread "api" has failed (ZeroDivisionError at', self.log)
+
+    ANSWER = ('[answer]\ninterface = "answer0"\nmanagement = "vmbr0"\nlan_cidr = "192.0.2.0/24"\n'
+              '[[answer.address]]\naddress = "192.0.2.20"\n'
+              '[[front]]\nkind = "tcp"\nname = "proxmox"\nlisten = "127.0.0.1:18017"\n'
+              'target = "192.0.2.20:8006"\nallow = ["192.0.2.0/24"]\n')
+
+    def answering(self, systemd: FakeSystemd) -> Daemon:
+        """At the pace of real time, because the answerer ticks by the real clock."""
+        self.addCleanup(systemd.close)
+        return Site(self.folder, config(more=self.ANSWER), speed=1.0).daemon(
+            systemd=Systemd(str(systemd.path), 0.06))
+
+    def test_the_end_of_the_capture_ends_the_daemon_and_the_signs_of_life(self) -> None:
+        dying = threading.Event()
+
+        class Net:
+            """The claim interface, until its socket dies."""
+            def __init__(self, inner: Any) -> None:
+                self.inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self.inner, name)
+
+            def recv(self, timeout_s: float = 1.0) -> bytes | None:
+                if dying.wait(0.02):
+                    raise HostnapError('the capture socket died')
+                return None
+
+        systemd = FakeSystemd(self.folder)
+        daemon = self.answering(systemd)
+        daemon.app.answer._net = Net(daemon.app.answer._net)
+        running = self.run_daemon(daemon)
+        ticks = daemon.app.answer
+        until(lambda: ticks._last_tick is not None and 'READY=1' in systemd.heard, 'the answerer at work')
+        seen = systemd.heard.count('WATCHDOG=1')
+        until(lambda: systemd.heard.count('WATCHDOG=1') > seen + 5, 'signs of life while it captures')
+        dying.set()
+        self.assertEqual(running.wait(), FAILED)
+        self.assertIn('The thread "answer-capture" has failed', self.log)
+        until(lambda: 'STOPPING=1' in systemd.heard, 'the end')
+        self.assertNotIn('WATCHDOG=1', systemd.heard[systemd.heard.index('STOPPING=1'):])
+
+    def test_an_answerer_that_hangs_ends_the_daemon(self) -> None:
+        daemon = self.answering(FakeSystemd(self.folder))
+        daemon.app.answer._last_tick = float('-inf')
+        daemon.app.answer.tick = lambda: None
+        self.assertEqual(self.run_daemon(daemon).wait(), FAILED)
+        self.assertIn('The answerer has not ticked for more than 10 s', self.log)
 
     def test_a_front_whose_thread_dies_is_noticed_but_one_client_is_not_enough(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:

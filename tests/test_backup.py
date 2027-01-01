@@ -2058,30 +2058,17 @@ class Records(unittest.TestCase):
                 self.assertIn(night.attempt('photos').run['unit'], told, 'its owner can find the run')
 
     def test_no_secret_stays_in_the_files_of_the_database(self):
-        """Neither from a command line, nor from what a program says, nor from a login that fails. Read as
-        bytes, so that no table and no journal is forgotten."""
+        """Neither from a command line nor from what a program says. Read as bytes, so that no table and
+        no journal is forgotten."""
         window = ONE['photos'].replace('save-photos"', 'save-photos", "--for=hunter2"')
         night = Night(self, window, prepare=photos(exit_code=3, output='the password is hunter2'))
-        token = night.simulation.pve.tokens[0]
-        secret = token.secret
-
-        def files():
-            return b''.join(path.read_bytes() for path in night.path.parent.iterdir() if path.is_file())
-
-        night.run_until_is('photos', State.RUNNING)
-        token.secret = '00000000-0000-4000-8000-000000000000'
-        night.run(5 * MINUTE)
-        token.secret = secret
-        self.assertNotIn(secret.encode(), files())
-        night.run_until_closed()
         night.finish()
         self.assertEqual(night.outcomes()['photos'][0], 'failed')
         for store in night.opened:
             store.close()
-        kept = files()
+        kept = b''.join(path.read_bytes() for path in night.path.parent.iterdir() if path.is_file())
         self.assertIn(b'photos', kept)
-        for word in (secret, 'hunter2'):
-            self.assertNotIn(word.encode(), kept)
+        self.assertNotIn(b'hunter2', kept)
 
     def test_people_are_told_what_went_wrong(self):
         night = Night(self, WINDOW + PHOTOS + GUEST, prepare=photos(exit_code=3))

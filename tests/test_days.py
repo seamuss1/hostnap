@@ -618,6 +618,15 @@ class Trouble(Days):
                 self.falls_asleep(lab, 5 * HOUR)
                 self.ordinary_night(lab, 1)
 
+    def test_a_refused_login_leaves_no_secret_in_the_files_of_the_database(self) -> None:
+        lab = self.lab(brisk(check='3m'))
+        token = lab.simulation.pve.tokens[0]
+        secret, token.secret = token.secret, '00000000-0000-4000-8000-000000000000'
+        lab.run(6 * HOUR)
+        kept = b''.join(path.read_bytes() for path in lab.app.store._path.parent.iterdir() if path.is_file())
+        self.assertIn(b'answered 401', kept)            # the refusal is on record, and only the refusal
+        self.assertNotIn(secret.encode(), kept)
+
     def test_a_cluster_that_needs_the_vote_of_the_host(self) -> None:
         lab = self.lab()
         lab.world.qdevice_up = False

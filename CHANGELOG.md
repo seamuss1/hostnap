@@ -4,6 +4,11 @@ All changes that somebody who uses hostnap can notice. The numbers follow
 [Semantic Versioning](https://semver.org/): before 1.0.0, the second number changes when a
 configuration or a script needs a change, and the entry says what to do.
 
+## Unreleased
+
+- Several claims can share one guest, each with some of its cards. Before, a claim for a guest had to
+  name all of its cards. The guest starts once and is asked to shut down after the last claim.
+
 ## 0.1.0 - 2026-12-30
 
 The first version.

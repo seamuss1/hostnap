@@ -399,10 +399,15 @@ class _GuestStarts:
                 return f'{name} has to wait: {self._name(other)} is using the graphics card {card}.', True
         for row in tx.query("SELECT gpus, owner, guest FROM claims WHERE state = 'preparing' "
                             "OR (state = 'granted' AND expires > ?)", tx.now):
-            taken = cards.keys() & set(decode(row['gpus']))
-            if taken and row['guest'] != guest.vmid:
+            if row['guest'] == guest.vmid:
+                continue
+            if taken := cards.keys() & set(decode(row['gpus'])):
                 return (f'{name} has to wait: {row["owner"]} has claimed the graphics card {min(taken)}.',
                         True)
+            # The claim need not name all cards of its guest, but the guest takes them all.
+            if taken := {card for card, users in cards.items() if row['guest'] in users}:
+                return (f'{name} has to wait: {self._name(row["guest"])} gets the graphics card '
+                        f'{min(taken)} with the claim of {row["owner"]}.', True)
         return '', False
 
     def _claim_card(self, tx: Tx, vmid: int, wish: Mapping[str, Any]) -> None:

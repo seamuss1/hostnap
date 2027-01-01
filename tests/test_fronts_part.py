@@ -233,10 +233,19 @@ class Guests(FrontCase):
         self.seen(guest(DESKTOP))
         self.assertEqual(self.starter.started, [DESKTOP] * 2)
 
-    def claim(self, state: str, vmid: int) -> None:
+    def test_a_claim_also_has_the_cards_of_its_guest_that_it_does_not_name(self) -> None:
+        self.ask()
+        self.wake()
+        self.claim('preparing', RENDER, 'card1')
+        self.assertIs(self.seen(guest(DESKTOP)), State.BUSY)
+        self.assertIn('Guest 4003 (render) gets the graphics card card0 with the claim of ada',
+                      self.fronts.status()[0].text)
+        self.assertEqual(self.starter.started, [])
+
+    def claim(self, state: str, vmid: int, card: str = 'card0') -> None:
         with self.store.tx() as tx:
             tx.execute("INSERT OR REPLACE INTO claims (id, gpus, owner, reason, guest, created, expires, "
-                       "ttl, state) VALUES ('c', ?, 'ada', 'x', ?, ?, ?, 600, ?)", encode(['card0']), vmid,
+                       "ttl, state) VALUES ('c', ?, 'ada', 'x', ?, ?, ?, 600, ?)", encode([card]), vmid,
                        tx.now, tx.now + 600, state)
 
     def test_a_guest_that_does_not_exist(self) -> None:

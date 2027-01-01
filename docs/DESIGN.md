@@ -296,16 +296,25 @@ environment, and never appear in arguments, logs, events or errors.
   waiting claim reserves all its cards against those behind it, or one that needs two could wait for
   ever. Until it is granted it ends after `wait_s` (1 h). The answer to a release says what became
   of each piece the claim held, and `hostnap claim release` exits non-zero when one is unconfirmed.
+- Several live claims may be for one guest, each with some of its cards. The first starts it, with
+  the hooks and the memory check of one start, and the others are granted once it runs. A guest
+  takes all its cards when it starts, so a claim is also prepared for those it does not name: it
+  waits while a claim ahead for a different guest, or for none, has one of them, and it asks their
+  holders to stop. The other way round, a claim waits for a card that the guest of a claim ahead is
+  about to take. "Ahead" is one order for all claims: granted, then those that have asked their
+  guest to start, then the queue. So no two claims wait for each other.
 - A wake front whose guest needs a card that another guest holds can claim it, when its `claim` sets
   a time. One claim per demand, in the name of the front. The claim stops the holder and starts the
   guest, and the front asks for nothing while the claim works. A claim that has not got its cards
   when the demand ends is released.
 - An on-demand guest that a claim started is asked to shut down once the claim has ended and the
-  guest has been quiet for 5 minutes, unless another claim is for it. If somebody else has started it
-  anew meanwhile, it is left alone. Guests that gave up a card are started again when no live
-  claim wants it. Both are tried again for a day and then left to the owner, who gets an alert at
-  the first failure and one at the end. No guest is ever forced, and none is shut down in observe mode. A
-  card held by a guest that is not tagged as reclaimable fails the claim at once and names the guest.
+  guest has been quiet for 5 minutes, unless another claim is for it. With several claims this is
+  after the last one, whichever of them started it. A claim for the guest that itself waits for a
+  claim on another of its cards does not count, because that one waits for the guest to stop. If
+  somebody else has started it anew meanwhile, it is left alone. Guests that gave up a card are
+  started again when no live claim wants it and the guest of none uses it. Both are tried again for a
+  day and then left to the owner, who gets an alert at the first failure and one at the end. No guest
+  is ever forced, and none is shut down in observe mode. A card held by a guest that is not tagged as reclaimable fails the claim at once and names the guest.
 - If the host goes off while a claim waits, it is woken again, as an automatic wake: cooldown and
   budget apply. Before the wake, a claim is refused when another owner's granted claim runs past
   this claim's `wait_s`: the queue cannot serve it inside its wait, so no power is spent on it.

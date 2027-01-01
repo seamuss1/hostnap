@@ -612,7 +612,8 @@ Right: `claim`. Asks for cards. You get an answer at once. The card comes when i
 
 Choose a new `op_id` for each claim. If the answer gets lost, send the same request again: you get the
 same claim and not a second one. Also possible: `wait_s` (how long to wait for the card, 1 hour if you
-say nothing), `priority`, `guest` (a guest to start with the card) and `wake` (false: only if the host
+say nothing), `priority`, `guest` (a guest to start with the card; `gpus` names one or more of its cards,
+and other claims for the same guest can have the rest) and `wake` (false: only if the host
 is on anyway).
 
 ```json answer
@@ -722,8 +723,10 @@ Right: `claim`. Gives the card back. `given` has one entry for each piece the cl
 `demand` that asked for the host, `state` is `withdrawn` or `ended`. For a `guest:<vmid>` it says
 what hostnap does from now on: `starts again` for a guest that gave up a card, once that card is
 free; `stops when idle` or `keeps running` for the guest the claim started; `untouched` for a guest
-the claim named and did not start. `unconfirmed` means hostnap cannot say, and the piece is not to
-be treated as given back. In every other claim answer `given` is empty.
+the claim named and did not start. A guest that the claim started `keeps running` while another claim
+for it lives. The last of these claims says `stops when idle`, also if an earlier one started the
+guest. `unconfirmed` means hostnap cannot say, and the piece is not to be treated as given back. In
+every other claim answer `given` is empty.
 
 ```json answer
 {

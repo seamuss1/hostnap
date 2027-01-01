@@ -15,6 +15,10 @@ it is asked to shut down once nobody uses it; otherwise a lost caller would cost
 claim's time. Guests that gave up their card are started again when no other claim wants it. Neither
 is given up after one failure: it is tried again, with growing pauses, for about a day.
 
+Several claims may be for one guest at the same time, each with some of its cards. The first one
+starts the guest and the others join it; it is asked to shut down after the last one. A guest takes
+all its cards when it starts, so it also needs those that no claim names.
+
 hostnap lends cards; it cannot see or stop what runs inside a guest.
 """
 from __future__ import annotations
@@ -174,7 +178,7 @@ def acquire(tx: Tx, request: ClaimRequest, host: HostConfig) -> ClaimStatus:
                               'Use a new one for each claim.')
             return _status(tx, known)
     if request.wake:
-        _refuse_before_waking(tx, owner, gpus, wait_s)
+        _refuse_before_waking(tx, owner, gpus, wait_s, request.guest, host)
     else:
         _check_on(tx)
     claim_id = new_id('c')
@@ -257,14 +261,21 @@ def given_back(tx: Tx, before: Pieces, host: HostConfig) -> tuple[Effect, ...]:
     for vmid in before.stopped:
         found.append(Effect(f'guest:{vmid}', 'starts again'))
     if before.guest is not None:
-        config = host.guest(before.guest)
-        if before.started:
-            state = ('stops when idle' if config is not None and config.role is Role.ON_DEMAND
-                     else 'keeps running')
-        else:
-            state = 'untouched'
-        found.append(Effect(f'guest:{before.guest}', state))
+        found.append(Effect(f'guest:{before.guest}', _guest_effect(tx, before.guest, before.started, host)))
     return tuple(found)
+
+
+def _guest_effect(tx: Tx, vmid: int, started: bool, host: HostConfig) -> str:
+    """Another claim may have started the guest, or may still be for it. The last one to end decides
+    that the guest stops, whichever of them started it."""
+    if not started and not any(job.work.started and job.claim.guest == vmid for job in _jobs(tx)[1]):
+        return 'untouched'
+    config = host.guest(vmid)
+    if config is None or config.role is not Role.ON_DEMAND:
+        return 'keeps running' if started else 'untouched'
+    if any(status.claim.guest == vmid and status.claim.state != 'queued' for status in live(tx)):
+        return 'keeps running' if started else 'untouched'
+    return 'stops when idle'
 
 
 def _demand_effect(tx: Tx, demand_id: str) -> Effect:
@@ -305,11 +316,16 @@ def _wanted_cards(request: ClaimRequest, host: HostConfig) -> tuple[str, ...]:
         if host.guest(request.guest) is None:
             raise Refused(f'Guest {request.guest} is not in the configuration.',
                           'Add a [[host.guest]] table for it.')
-        missing = [card.name for card in host.gpus
-                   if request.guest in card.guests and card.name not in request.gpus]
-        if missing:
-            raise Refused(f'Guest {request.guest} also uses {_and(missing)}.', 'Claim all of its cards.')
+        its_own = _listed(request.guest, host)
+        if its_own and not its_own & set(request.gpus):
+            raise Refused(f'Guest {request.guest} does not use {_and(request.gpus)}.',
+                          f'Its cards are {_and(name for name in known if name in its_own)}.')
     return tuple(name for name in known if name in request.gpus)
+
+
+def _listed(vmid: int | None, host: HostConfig) -> frozenset[str]:
+    """The cards that the configuration gives to this guest."""
+    return frozenset(card.name for card in host.gpus if vmid in card.guests)
 
 
 def _check_on(tx: Tx) -> None:
@@ -318,16 +334,19 @@ def _check_on(tx: Tx) -> None:
                       'Ask again without that restriction, or run "hostnap wake" first.')
 
 
-def _refuse_before_waking(tx: Tx, owner: str, gpus: tuple[str, ...], wait_s: float) -> None:
+def _refuse_before_waking(tx: Tx, owner: str, gpus: tuple[str, ...], wait_s: float,
+                          guest: int | None, host: HostConfig) -> None:
     """The host is off, so this claim would spend power on a wake. When a granted claim of another
     owner holds one of the cards past this claim's wait, the queue cannot serve this claim inside
-    its wait: refuse before the demand is made, so that no power is spent."""
+    its wait: refuse before the demand is made, so that no power is spent. The same goes for a card
+    that the claim does not name but its guest uses, unless the other claim is for that guest too."""
     if tx.operation().phase not in (Phase.ASLEEP, Phase.POWERING_OFF):
         return
     for row in _live_rows(tx):
         if row['state'] != 'granted' or row['owner'] == owner:
             continue
-        shared = [name for name in gpus if name in _gpus(row)]
+        needed = set(gpus) if row['guest'] == guest else _listed(guest, host).union(gpus)
+        shared = [name for name in _gpus(row) if name in needed]
         if shared and row['expires'] > tx.now + wait_s:
             raise Refused(f'The host is off, and {row["owner"]} has {_and(shared)} for another '
                           f'{_minutes(row["expires"] - tx.now)}. This claim may wait for '
@@ -500,12 +519,23 @@ class _Job:
     work: _Work
 
 
+def _in_turn(tx: Tx) -> tuple[Claim, ...]:
+    """The live claims, each behind those it has to give way to: first those that have their cards, then
+    those that have asked their guest to start, then the others as in the queue. A start cannot be
+    taken back, so not even a claim with a higher priority goes before it."""
+    def rank(claim: Claim) -> int:
+        if claim.state == 'granted':
+            return 0
+        return 1 if claim.state == 'preparing' and _load_work(tx, claim.id).started else 2
+    return tuple(sorted((status.claim for status in live(tx)), key=rank))
+
+
 @dataclass(frozen=True)
 class _Tick:
     """What one step decides from."""
     look: Look
     guests: Mapping[int, GuestState]
-    live: tuple[Claim, ...]
+    live: tuple[Claim, ...]                 # as ``_in_turn`` orders them
     lingering: frozenset[int]               # guests started for claims that have ended
     owed: frozenset[int]                    # guests that gave their card to one and shall run again
     in_backup: frozenset[int] | None        # guests a backup job works in; None: it could be any
@@ -514,13 +544,11 @@ class _Tick:
     def task_runs(self, types: Collection[str], vmid: int) -> bool:
         return any(task['type'] in types and task['id'] == str(vmid) for task in self.look.view.tasks or ())
 
-    def ahead_of(self, mine: Claim) -> list[Claim]:
+    def ahead_of(self, mine: Claim) -> tuple[Claim, ...]:
         """The claims that ``mine``, which is being prepared, has to give way to: those that have their
         cards and those that began earlier. Queued ones come last in ``live``: they have no right yet, or
         they would hold up those in front of them."""
-        before = self.live.index(mine)
-        return [claim for place, claim in enumerate(self.live)
-                if claim != mine and (claim.state == 'granted' or place < before)]
+        return self.live[:self.live.index(mine)]
 
     def user_of(self, vmid: int, mine: Claim) -> Claim | None:
         """The claim ahead of ``mine`` that this guest runs for. The guest must not be shut down for
@@ -608,7 +636,7 @@ class Claims:
         with self._store.read() as tx:
             preparing, ended = _jobs(tx)
             tick = _Tick(look, {guest.vmid: guest for guest in look.view.guests or ()},
-                         tuple(status.claim for status in live(tx)),
+                         _in_turn(tx),
                          frozenset(job.claim.guest for job in ended
                                    if job.work.started and job.claim.guest is not None),
                          frozenset(vmid for job in ended for vmid in job.work.stopped),
@@ -675,20 +703,26 @@ class Claims:
         if tick.booting or any(tick.task_runs(_START_TASKS, vmid)
                                for vmid in tick.guests if vmid != claim.guest):
             return self._wait(job, 'Other guests are still starting.')
+        needed = frozenset(claim.gpus)
         try:
             held = self._held(own) if own else _Held()
-            holders = self._holders(claim, tick)
+            if own and own.status != 'running':
+                needed |= held.certain      # it starts with all its cards or not at all
+            waits = self._gives_way(claim, own, held, needed, tick)
+            holders = self._holders(claim, needed, tick)
         except HostnapError as error:
             return self._wait(job, str(error))
-        if own and (beyond := held.certain - set(claim.gpus)):
-            return self._fail(job, f'{self._called(own)} also uses {_and(sorted(beyond))}. '
-                                   'Claim all of its cards.')
+        if own and held.certain and not held.certain & set(claim.gpus):
+            return self._fail(job, f'{self._called(own)} does not use {_and(claim.gpus)}. It uses '
+                                   f'{_and(sorted(held.certain))}.')
+        if waits:
+            return self._wait(job, waits)
         if holders:
-            return self._free(job, holders, tick)
+            return self._free(job, holders, needed, tick)
         if own is None:
             return self._grant(job, own, tick)
         for other in tick.ahead_of(claim):
-            if shared := held.possible & set(other.gpus):
+            if other.guest != claim.guest and (shared := held.possible & set(other.gpus)):
                 return self._wait(job, f'{self._called(own)} may also use {_and(sorted(shared))}, which '
                                        f'{other.owner} has claimed.')
         if own.status != 'running':
@@ -697,27 +731,47 @@ class Claims:
             return self._wait(job, f'{self._called(own)} is still shutting down and is started again then.')
         return self._grant(job, own, tick)
 
-    def _holders(self, claim: Claim, tick: _Tick) -> dict[int, _Held]:
-        """The other guests that have a claimed card. One that does not say it is stopped may."""
+    def _gives_way(self, claim: Claim, own: GuestState | None, held: _Held, needed: Collection[str],
+                   tick: _Tick) -> str:
+        """Why the claims ahead leave no room for this one, although it has the turn for its own cards: a
+        guest takes all its cards, also those that its claim does not name. Claims for one guest do not
+        stand in each other's way, but only the first of them starts it."""
+        for other in tick.ahead_of(claim):
+            if own and other.guest == own.vmid:
+                if other.state == 'preparing' and own.status != 'running':
+                    return f'{self._called(own)} is started for the claim of {other.owner}: {other.reason}'
+                continue
+            if own and (shared := held.certain & set(other.gpus)):
+                return (f'{self._called(own)} also uses {_and(sorted(shared))}, and {other.owner} has '
+                        f'claimed that: {other.reason}')
+            guest = tick.guests.get(other.guest) if other.guest is not None else None
+            if other.state == 'preparing' and guest and (shared := self._held(guest).certain & set(needed)):
+                return (f'{self._called(guest)} also uses {_and(sorted(shared))} and is started for the '
+                        f'claim of {other.owner}: {other.reason}')
+        return ''
+
+    def _holders(self, claim: Claim, needed: Collection[str], tick: _Tick) -> dict[int, _Held]:
+        """The other guests that have a needed card. One that does not say it is stopped may."""
         found = {}
         for guest in tick.guests.values():
             if guest.vmid != claim.guest and guest.status != 'stopped':
                 held = self._held(guest)
-                if (held.certain | held.possible) & set(claim.gpus):
+                if held.cards & set(needed):
                     found[guest.vmid] = held
         return found
 
     def _held(self, guest: GuestState) -> _Held:
         """The configuration knows best. Only for a guest it does not name with any card are devices
         that cannot be told apart taken for the claimed card."""
-        listed = frozenset(card.name for card in self._host.gpus if guest.vmid in card.guests)
+        listed = _listed(guest.vmid, self._host)
         devices = self._pve.guest_config(guest.vmid, guest.type).devices
         seen = [_cards_of(device, self._host.gpus) for device in devices]
         certain = listed.union(*(held.certain for held in seen))
         return _Held(certain, frozenset() if listed else
                      frozenset().union(*(held.possible for held in seen)) - certain)
 
-    def _free(self, job: _Job, holders: Mapping[int, _Held], tick: _Tick) -> _Progress:
+    def _free(self, job: _Job, holders: Mapping[int, _Held], needed: Collection[str],
+              tick: _Tick) -> _Progress:
         """Get the cards from other guests. If one of them may not be asked, none is."""
         asked = []
         waits = ''
@@ -732,7 +786,7 @@ class Claims:
             elif vmid in tick.lingering:
                 waits = waits or f'{who} still uses the card after its claim has ended.'
             elif config is None or not config.reclaimable:
-                return self._fail(job, f'{who} {_why_not_free(held, job.claim)}')
+                return self._fail(job, f'{who} {_why_not_free(held, needed)}')
             elif tick.look.mode is not Mode.ARMED:
                 return self._fail(job, f'{who} uses the card, and hostnap shuts nothing down before it is '
                                        'armed.')
@@ -876,17 +930,27 @@ class Claims:
             return self._goodbye_failed(job, guest, f'{self._called(guest)} was asked to, but did not shut '
                                         'down.', tick)
         if tick.look.mode is not Mode.ARMED or self._is_paused(job, f'stop:{vmid}', tick) \
-                or self._why_busy(guest, GOODBYE_QUIET_S, tick) or self._is_wanted_now(guest.vmid):
+                or self._why_busy(guest, GOODBYE_QUIET_S, tick) or self._is_wanted_now(guest):
             return _Progress.IDLE       # nothing is ever shut down before hostnap is armed
         if problem := self._shut_down(job, guest, tick):
             return self._goodbye_failed(job, guest, problem, tick)
         return _Progress.ACTED
 
-    def _is_wanted_now(self, vmid: int) -> bool:
+    def _is_wanted_now(self, guest: GuestState) -> bool:
         """Is there a claim for this guest whose turn it is? Read again, so that one is seen as well that
-        came since this tick began."""
+        came since this tick began. One that waits for a claim on another card of the guest has to
+        let it go: that claim waits for the guest to stop, and both would wait for ever."""
         with self._store.read() as tx:
-            return any(status.claim.guest == vmid and status.claim.state != 'queued' for status in live(tx))
+            found = _in_turn(tx)
+        try:
+            cards = self._held(guest).cards
+        except HostnapError:
+            return True
+        return any(claim.guest == guest.vmid and (claim.state == 'granted' or (
+                       claim.state == 'preparing'
+                       and not any(other.guest != guest.vmid and cards & set(other.gpus)
+                                   for other in found[:place])))
+                   for place, claim in enumerate(found))
 
     def _goodbye_failed(self, job: _Job, guest: GuestState, problem: str, tick: _Tick) -> _Progress:
         given_up = self._failed(job, f'stop:{guest.vmid}', guest.vmid, 'guest-stop-failed',
@@ -928,10 +992,13 @@ class Claims:
         return progress
 
     def _has_lost_its_card(self, guest: GuestState, tick: _Tick) -> bool:
-        """Does any card of this guest, not only the one it gave up, belong to a claim by now? Or is it
-        still with a guest that hostnap is about to shut down?"""
+        """Does any card of this guest, not only the one it gave up, belong to a claim by now, or to the
+        guest of one? Or is it still with a guest that hostnap is about to shut down?"""
         cards = self._held(guest).cards
         if any(claim.guest == guest.vmid or cards & set(claim.gpus) for claim in tick.live):
+            return True
+        lent = {claim.guest for claim in tick.live if claim.guest is not None}
+        if any(cards & self._held(tick.guests[vmid]).certain for vmid in lent if vmid in tick.guests):
             return True
         others = (tick.guests[vmid] for vmid in tick.lingering - {guest.vmid} if vmid in tick.guests)
         return any(other.status != 'stopped' and cards & self._held(other).cards for other in others)
@@ -1211,10 +1278,10 @@ def _not_startable(guest: GuestState) -> str:
     return f'{why} and cannot be started yet.'
 
 
-def _why_not_free(held: _Held, claim: Claim) -> str:
-    if certain := sorted(held.certain & set(claim.gpus)):
+def _why_not_free(held: _Held, needed: Collection[str]) -> str:
+    if certain := sorted(held.certain & set(needed)):
         return f'is running and uses {_and(certain)}.'
-    return (f'is running with a device that may be {_and(sorted(held.possible & set(claim.gpus)))}. '
+    return (f'is running with a device that may be {_and(sorted(held.possible & set(needed)))}. '
             'Name this guest in the "guests" of the [[host.gpu]] that it really uses. If it uses none, give '
             'the claimed card by its PCI address.')
 

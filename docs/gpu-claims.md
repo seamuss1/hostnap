@@ -115,6 +115,23 @@ controller carries out on its following looks. A piece that hostnap cannot confi
 command then exits with a non-zero code: what is not confirmed is not given back. If hostnap gives
 no answer for 30 seconds, the command says so and exits with a non-zero code as well.
 
+## Two jobs in one guest
+
+A guest that has several cards can serve several claims at the same time. Each claim names the cards
+that it uses:
+
+```sh
+hostnap claim acquire --gpu card0 --guest 4202 --ttl 2h --reason training
+hostnap claim acquire --gpu card1 --guest 4202 --ttl 1h --reason tests
+```
+
+- The first claim starts the guest. The second one joins it, without another start.
+- The guest stays up until the last of its claims has ended. Only then is it asked to shut down, and
+  only then can a claim for another guest have one of its cards.
+- A guest takes all its cards when it starts, also those that no claim names. So a claim waits while
+  another card of its guest is claimed for a different guest, or without a guest. A `reclaimable`
+  guest that has such a card is asked to shut down for it.
+
 ## More options
 
 | Option | Meaning |
@@ -134,7 +151,8 @@ no answer for 30 seconds, the command says so and exits with a non-zero code as 
   no power is spent on the wake. Give a longer `--give-up-after`, or ask again when `claim list` shows
   the cards free.
 - If a guest has the card that is neither `reclaimable` nor started by a claim, the claim fails at once
-  and names this guest.
+  and names this guest. This also counts for the other cards of the claim's own guest before it starts.
+- A claim with `--guest` names at least one card that this guest uses.
 - A guest with the tag `keep-awake`, with a console open, or with a connection through a
   [wake front](wake-fronts.md) is not asked to shut down.
 - While hostnap only watches, claims work, but no guest is shut down for them.

@@ -16,7 +16,7 @@ from hostnap import claims, holds
 from hostnap.claims import ClaimRequest, Claims, ClaimStatus
 from hostnap.config import HookConfig, HostConfig, parse
 from hostnap.hooks import HookRunner
-from hostnap.model import Claim, HookMoment, Kind, Mode, Phase, Refused, Role
+from hostnap.model import HookMoment, Kind, Mode, Phase, Refused, Role
 from hostnap.parts import Look
 from hostnap.ports import Finished
 from hostnap.pve import Endpoint, PveClient, PveView
@@ -87,6 +87,9 @@ max_runtime = "1h"
 ''')
 CARDS = {'card0': '0000:03:00.0', 'card1': 'mapping=render-card'}
 
+# The same host, but guest 4202 uses both cards.
+BOTH = replace(CONFIG.host, gpus=(replace(CONFIG.host.gpus[0], guests=(TRAINING,)), CONFIG.host.gpus[1]))
+
 # The same host with the owner's programs before the start and the stop of a guest.
 HOOKED = replace(CONFIG.host, hooks=(
     HookConfig(moment=HookMoment.BEFORE_START, name='start-gate', command=('/usr/local/bin/hook',)),
@@ -155,6 +158,7 @@ class Process:
 class ClaimsCase(unittest.TestCase):
     mode = Mode.ARMED
     awake = True
+    host = CONFIG.host
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory(dir=IN_MEMORY)
@@ -169,7 +173,7 @@ class ClaimsCase(unittest.TestCase):
     def start(self) -> None:
         self.simulation = simulate(self.world)
         self.process = Process(self.simulation.ports(), self.path, self.world,
-                               self.simulation.pve.tokens[0], self.mode)
+                               self.simulation.pve.tokens[0], self.mode, self.host)
 
     def restart(self) -> None:
         """hostnap ends and begins again. Only the disk remembers."""
@@ -185,7 +189,7 @@ class ClaimsCase(unittest.TestCase):
             return function(tx, *args, **options)
 
     def acquire(self, *gpus: str, **more: Any) -> ClaimStatus:
-        return self.do(claims.acquire, ask(*gpus, **more), CONFIG.host)
+        return self.do(claims.acquire, ask(*gpus, **more), self.host)
 
     def find(self, claim: ClaimStatus | str) -> ClaimStatus:
         with self.process.store.read() as tx:
@@ -279,7 +283,7 @@ class Requests(ClaimsCase):
                 ('no card named card7', ask('card7')),
                 ('needs a card', replace(ask(), gpus=())),
                 ('Guest 4999 is not in the configuration', ask(guest=4999)),
-                ('Guest 4202 also uses card1', ask('card0', guest=TRAINING)),
+                ('Guest 4202 does not use card0', ask('card0', guest=TRAINING)),
                 ('duration', ask(ttl_s=59)),
                 ('duration', ask(ttl_s=86401)),
                 ('duration', ask(ttl_s=float('nan'))),
@@ -892,10 +896,9 @@ class Preparing(ClaimsCase):
         self.run_for(1200, lambda: not self.leftovers())
         self.assertEqual((self.asked('start'), self.running()), ([INFERENCE], ALWAYS))
 
-    def test_the_guest_of_a_claim_may_have_no_other_card(self) -> None:
-        self.world.guests[DESKTOP].gpus = ('0000:03:00', 'mapping=render-card')
-        failed = self.run_until(self.acquire(guest=DESKTOP), 'failed')
-        self.assertIn('Guest 4002 (desktop) also uses card1', failed.note)
+    def test_the_guest_of_a_claim_uses_one_of_its_cards(self) -> None:
+        failed = self.run_until(self.acquire('card1', guest=DESKTOP), 'failed')
+        self.assertIn('Guest 4002 (desktop) does not use card1. It uses card0.', failed.note)
         self.assertEqual((self.asked('shutdown'), self.asked('start')), ([], []))
 
     def test_a_guest_that_is_gone_or_does_not_start_fails_the_claim(self) -> None:
@@ -1441,6 +1444,215 @@ class Granted(ClaimsCase):
         self.assertEqual((self.state(claim), self.running()), ('expired', ALWAYS))
 
 
+class SomeOfTheCards(ClaimsCase):
+    """Guest 4202 uses both cards. Claims for it may name one of them and live side by side."""
+    host = BOTH
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.world.guests[TRAINING].gpus = ('0000:03:00,pcie=1', 'mapping=render-card,pcie=1')
+
+    def part(self, card: str, owner: str, **more: Any) -> ClaimStatus:
+        return self.acquire(card, owner=owner, guest=TRAINING, **more)
+
+    def both(self, **more: Any) -> tuple[ClaimStatus, ClaimStatus]:
+        """Two granted claims for the guest. The first one has started it."""
+        first = self.run_until(self.part('card0', 'alice', **more), 'granted')
+        return first, self.run_until(self.part('card1', 'bob'), 'granted', 60)
+
+    def given(self, claim: ClaimStatus) -> claims.Effect:
+        """What the release says of the guest."""
+        before = self.do(claims.pieces, claim.claim.id)
+        self.release(claim)
+        return self.do(claims.given_back, before, self.host)[-1]
+
+    def assert_over(self) -> None:
+        """The guest was started once and asked to stop once, and its card went back to 4201."""
+        self.run_for(1200, lambda: not self.leftovers())
+        self.assertEqual((self.asked('start'), self.asked('shutdown'), self.running()),
+                         ([TRAINING, INFERENCE], [INFERENCE, TRAINING], ALWAYS))
+
+    def test_two_claims_for_one_guest_are_granted_together(self) -> None:
+        first, second = self.part('card0', 'alice'), self.part('card1', 'bob')
+        self.process.tick()
+        self.run_for(20)
+        self.assertEqual(self.find(second).note,
+                         'Guest 4202 (training) is started for the claim of alice: render')
+        self.run_until(first, 'granted')
+        self.run_until(second, 'granted', 60)
+        self.assertEqual(self.state(first), 'granted')
+        self.assertEqual((self.asked('start'), self.asked('shutdown')), ([TRAINING], [INFERENCE]))
+        self.release(first)
+        self.release(second)
+        self.assert_over()
+
+    def test_a_claim_joins_a_guest_that_runs_for_another_claim(self) -> None:
+        self.both()
+        self.assertEqual(self.asked('start'), [TRAINING])
+
+    def test_the_owners_program_runs_once_for_a_start_and_once_for_a_stop(self) -> None:
+        ran: list[str] = []
+
+        def program(argv, stdin, env):
+            ran.append(f'{env["HOSTNAP_MOMENT"]} {env["HOSTNAP_GUEST"]}')
+            return Finished(0, '', '')
+        self.simulation.runner.programs['hook'] = program
+        self.process.store.close()
+        self.process = Process(self.simulation.ports(), self.path, self.world, self.simulation.pve.tokens[0],
+                               self.mode, replace(BOTH, hooks=HOOKED.hooks), with_hooks=True)
+        self.world.guests[INFERENCE].held_gpus = ()
+        first, second = self.part('card0', 'alice'), self.part('card1', 'bob')
+        self.run_until(first, 'granted')
+        self.run_until(second, 'granted', 60)
+        self.assertEqual(ran, ['before-start 4202'])
+        self.release(first)
+        self.run_for(900)
+        self.assertEqual(ran, ['before-start 4202'])
+        self.release(second)
+        self.run_for(900, lambda: not self.leftovers())
+        self.assertEqual(ran, ['before-start 4202', 'before-stop 4202'])
+
+    def test_the_guest_stops_after_the_last_claim(self) -> None:
+        first, second = self.both()
+        self.assertEqual(self.given(first), claims.Effect('guest:4202', 'keeps running'))
+        self.run_for(1800)
+        self.assertEqual((self.state(second), self.asked('shutdown')), ('granted', [INFERENCE]))
+        self.assertTrue(self.world.guests[TRAINING].running)
+        self.assertEqual(self.given(second), claims.Effect('guest:4202', 'stops when idle'))
+        self.assert_over()
+
+    def test_the_claim_that_started_the_guest_may_also_be_the_last(self) -> None:
+        first, second = self.both()
+        self.assertEqual(self.given(second), claims.Effect('guest:4202', 'untouched'))
+        self.run_for(1800)
+        self.assertEqual(self.asked('shutdown'), [INFERENCE])
+        self.release(first)
+        self.assert_over()
+
+    def test_one_of_two_claims_expires(self) -> None:
+        first, second = self.both(ttl_s=600)
+        self.run_until(first, 'expired', 700)
+        self.run_for(1200)
+        self.assertEqual((self.state(second), self.asked('shutdown')), ('granted', [INFERENCE]))
+        self.run_until(second, 'expired', 7200)
+        self.assert_over()
+
+    def test_another_claim_gets_a_held_card_after_the_last_claim_for_the_guest(self) -> None:
+        for guest in (DESKTOP, None):
+            with self.subTest(guest=guest):
+                first, second = self.both()
+                other = self.acquire('card0', owner='carol', guest=guest)
+                asked = len(self.asked('shutdown'))
+                self.run_for(120)
+                self.assertEqual(self.find(other).note, 'alice has card0: render')
+                self.release(first)
+                self.run_for(1200)
+                self.assertEqual((self.state(other), len(self.asked('shutdown'))), ('preparing', asked))
+                self.assertIn('it runs for the claim of bob: render', self.find(other).note)
+                self.release(second)
+                self.run_until(other, 'granted')
+                self.assertEqual(self.asked('shutdown')[asked:], [TRAINING])
+                self.release(other)
+                self.run_for(1800, lambda: not self.leftovers())
+                self.assertEqual(self.running(), ALWAYS)
+
+    def test_a_claim_waits_while_another_card_of_its_guest_is_claimed_for_somebody_else(self) -> None:
+        for guest in (DESKTOP, None):
+            with self.subTest(guest=guest):
+                other = self.run_until(self.acquire('card0', owner='carol', guest=guest), 'granted')
+                starts = len(self.asked('start'))
+                claim = self.part('card1', 'bob')
+                self.run_for(600)
+                self.assertEqual((self.state(claim), len(self.asked('start'))), ('preparing', starts))
+                self.assertEqual(self.find(claim).note, 'Guest 4202 (training) also uses card0, and carol '
+                                                        'has claimed that: render')
+                self.release(other)
+                self.run_until(claim, 'granted')
+                self.release(claim)
+                self.run_for(1800, lambda: not self.leftovers())
+                self.assertEqual(self.running(), ALWAYS)
+
+    def test_a_restart_of_hostnap_with_two_live_claims(self) -> None:
+        first, second = self.both()
+        self.restart()
+        self.run_for(900)
+        self.assertEqual((self.state(first), self.state(second)), ('granted', 'granted'))
+        self.release(first)
+        self.restart()
+        self.run_for(900)
+        self.assertEqual((self.state(second), self.asked('shutdown')), ('granted', [INFERENCE]))
+        self.release(second)
+        self.restart()
+        self.assert_over()
+
+    def test_a_restart_in_every_tick_starts_the_guest_once(self) -> None:
+        self.world.guests[INFERENCE].held_gpus = ()
+        first, second = self.part('card0', 'alice'), self.part('card1', 'bob')
+        for _ in range(60):
+            self.restart()
+            self.run_for(10)
+        self.assertEqual((self.state(first), self.state(second)), ('granted', 'granted'))
+        self.assertEqual(self.asked('start'), [TRAINING])
+
+    def test_a_guest_also_gets_the_card_that_no_claim_names(self) -> None:
+        """Guest 4202 cannot start without card0, which 4201 holds."""
+        claim = self.run_until(self.part('card1', 'bob'), 'granted')
+        self.assertEqual(self.asked('shutdown'), [INFERENCE])
+        self.release(claim)
+        self.assert_over()
+
+    def test_a_holder_of_the_card_that_no_claim_names_may_refuse(self) -> None:
+        self.world.guests[INFERENCE].held_gpus = ()
+        self.world.start_guest(self.world.guests[DESKTOP], PERSON)
+        self.world.advance(200)
+        failed = self.run_until(self.part('card1', 'bob'), 'failed')
+        self.assertEqual(failed.note, 'Guest 4002 (desktop) is running and uses card0.')
+
+    def test_a_card_is_not_free_while_a_claim_starts_the_guest_that_uses_it(self) -> None:
+        """Also not for a claim with a higher priority that comes after the start was asked for."""
+        self.world.guests[INFERENCE].held_gpus = ()
+        self.world.faults.add(f'pve POST /nodes/titan/qemu/{TRAINING}/status/start', 'drop')
+        first = self.part('card0', 'alice')
+        self.run_for(300, lambda: '4202 (training) is starting' in self.find(first).note)
+        other = self.acquire('card1', owner='carol', priority=5)
+        self.run_for(20)
+        self.assertEqual(self.find(other).note, 'Guest 4202 (training) also uses card1 and is started for '
+                                                'the claim of alice: render')
+        self.run_until(first, 'granted')
+        self.run_for(300)
+        self.assertEqual(self.state(other), 'preparing')
+        self.release(first)
+        self.run_until(other, 'granted')
+
+    def test_two_claims_that_wait_for_each_other_s_card_do_not_wait_for_ever(self) -> None:
+        """carol waits until the guest of the ended claim stops. bob wants that guest, but came later."""
+        self.release(self.run_until(self.part('card0', 'alice'), 'granted'))
+        carol = self.acquire('card0', owner='carol')
+        bob = self.part('card1', 'bob')
+        self.run_until(carol, 'granted')
+        self.assertEqual(self.state(bob), 'preparing')
+        self.release(carol)
+        self.run_until(bob, 'granted')
+
+    def test_a_guest_does_not_come_back_onto_a_card_that_the_guest_of_a_claim_takes(self) -> None:
+        """4201 gave card0 to alice. bob's claim names only card1, but its guest takes card0 as well."""
+        alice = self.run_until(self.acquire('card0'), 'granted')
+        bob = self.part('card1', 'bob')
+        self.release(alice)
+        self.run_until(bob, 'granted')
+        self.run_for(900)
+        self.assertEqual(self.asked('start'), [TRAINING])
+        self.release(bob)
+        self.assert_over()
+
+    def test_a_card_that_the_guest_needs_counts_before_a_wake(self) -> None:
+        self.run_until(self.acquire('card0'), 'granted')
+        self.set_phase(Phase.ASLEEP)
+        with self.refused('alice has card0 for another 120 minutes'):
+            self.part('card1', 'bob', wait_s=600)
+        self.acquire('card1', owner='bob', wait_s=600)
+
+
 class TheOwnersPrograms(ClaimsCase):
     """The claim's guest and the holders it asks to stop, with the owner's programs before the
     start and the stop."""
@@ -1543,8 +1755,7 @@ class Devices(unittest.TestCase):
         guest.name = 'nas'
         held = part._held(guest)
         self.assertEqual(held.possible, {'card0', 'card1'})
-        claim = Claim('c', ('card0',), 'alice', 'render', 0, 0, 1)
-        self.assertIn('may be card0', claims._why_not_free(held, claim))
+        self.assertIn('may be card0', claims._why_not_free(held, ('card0',)))
         guest.vmid = TRAINING
         self.assertEqual((part._held(guest).certain, part._held(guest).possible), ({'card1'}, frozenset()))
 
@@ -1563,12 +1774,16 @@ class PowerCuts(unittest.TestCase):
         waits.start()
         self.addCleanup(waits.stop)
         self.number = 0
+        self.host = CONFIG.host
+        self.wishes = (ask(guest=DESKTOP, ttl_s=300, op_id='job-1'),)
         self.outcomes: list[str] = []
 
     def live_through(self, *outages: Outage, awake: bool = True) -> Controller[Process]:
         self.number += 1
         path = self.folder / f'{self.number}.sqlite3'
         world = lab(awake=awake)
+        if self.host is BOTH:
+            world.guests[TRAINING].gpus = ('0000:03:00,pcie=1', 'mapping=render-card,pcie=1')
         simulation = simulate(world)
         with (store := Store(path, simulation.clock)).tx() as tx:
             tx.save_operation(Operation(phase=Phase.AWAKE if awake else Phase.ASLEEP))
@@ -1579,7 +1794,7 @@ class PowerCuts(unittest.TestCase):
         def start(ports: SimPorts, life: Lifeline) -> Process:
             while opened:
                 opened.pop().close()    # the kernel does this for a dead process
-            process = Process(ports, path, world, simulation.pve.tokens[0], Mode.ARMED)
+            process = Process(ports, path, world, simulation.pve.tokens[0], Mode.ARMED, self.host)
             opened.append(process.store)
             guard_store(process.store, life)
             return process
@@ -1587,8 +1802,8 @@ class PowerCuts(unittest.TestCase):
         def tick(process: Process) -> float:
             if not done:        # the caller repeats the request until it hears an answer
                 with process.store.tx() as tx:
-                    claim = claims.acquire(tx, ask(guest=DESKTOP, ttl_s=300, op_id='job-1'), CONFIG.host)
-                done.append(claim.claim.id)
+                    found = [claims.acquire(tx, wish, self.host) for wish in self.wishes]
+                done.extend(claim.claim.id for claim in found)
             return process.tick()
 
         def over() -> bool:
@@ -1596,9 +1811,10 @@ class PowerCuts(unittest.TestCase):
             with controller.process.store.read() as tx:
                 rows = tx.query('SELECT state FROM claims')
                 left = tx.query("SELECT 1 FROM meta WHERE key LIKE 'claim:%'")
-            self.assertLessEqual(len(rows), 1)
+            self.assertLessEqual(len(rows), len(self.wishes))
             self.outcomes = [row['state'] for row in rows]
-            return bool(rows) and rows[0]['state'] in ('expired', 'failed') and not left and world.host_ready
+            return (bool(rows) and set(self.outcomes) <= {'expired', 'failed'} and not left
+                    and world.host_ready)
 
         self.addCleanup(lambda: [store.close() for store in opened])
         controller = Controller(simulation, start, tick, outages=outages,
@@ -1609,13 +1825,14 @@ class PowerCuts(unittest.TestCase):
         assert controller.process is not None
         controller.process.tick()
         invariants.check_settled(world, ALWAYS, report(controller.process))
-        self.assertFalse(world.guests[DESKTOP].running)
+        self.assertFalse(world.guests[DESKTOP].running or world.guests[TRAINING].running)
         return controller
 
     def sweep(self, *moments: When, awake: bool, **how: Any) -> None:
         """To die before an effect is the same as to die after the one before it, so that is left out."""
         effects = len(self.live_through(awake=awake).life.effects)
-        self.assertEqual(self.outcomes, ['expired'], 'without an outage the claim is granted')
+        self.assertEqual(self.outcomes, ['expired'] * len(self.wishes),
+                         'without an outage every claim is granted')
         for cut in every_cut(effects):
             if cut.when not in moments:
                 continue
@@ -1623,6 +1840,12 @@ class PowerCuts(unittest.TestCase):
                 self.assertEqual(self.live_through(Outage(cut, **how), awake=awake).deaths, 1)
 
     def test_the_controller_dies_while_it_takes_the_card_from_a_guest(self) -> None:
+        self.sweep(When.MIDDLE, When.AFTER, awake=True)
+
+    def test_the_controller_dies_while_two_claims_share_a_guest(self) -> None:
+        self.host = BOTH
+        self.wishes = (ask('card0', guest=TRAINING, ttl_s=300, op_id='job-1'),
+                       ask('card1', guest=TRAINING, ttl_s=900, op_id='job-2', owner='bob'))
         self.sweep(When.MIDDLE, When.AFTER, awake=True)
 
     def test_the_controller_dies_while_it_wakes_the_host(self) -> None:

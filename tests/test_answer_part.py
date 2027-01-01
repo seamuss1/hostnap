@@ -252,6 +252,18 @@ class TheHostAddress(AnswererCase):
         (line,) = made.status()
         self.assertEqual(line.problem, 'The host is awake.')
 
+    def test_a_held_address_goes_when_the_host_is_seen_to_have_power(self) -> None:
+        """Somebody pressed the power button, and hostnap has no part in it."""
+        for power in (Power.ON, Power.UNKNOWN):
+            with self.subTest(power):
+                made = self.answerer(host_entry())
+                self.claim_host(made)
+                self.assertEqual(self.net.on, {ADDRESS: 27})
+                made.blockers(self.look(phase=Phase.ASLEEP, power=power))
+                made.tick()
+                self.assertEqual(self.net.on, {})
+                made.stop()
+
     def test_a_host_on_the_way_down_proves_nothing(self) -> None:
         made = self.answerer(host_entry())
         made.blockers(self.look(phase=Phase.POWERING_OFF))
@@ -629,6 +641,16 @@ class TheFrames(AnswererCase):
         self.net.incoming.append(self.frame(OWNER, header, frames.ETHERTYPE_IPV4))
         made.pump()
         self.assertEqual(self.net.on, {})
+
+    def test_a_stranger_that_asks_from_the_address_ends_the_claim_on_record(self) -> None:
+        made = self.answerer(host_entry())
+        self.claim_host(made)
+        self.net.incoming.append(self.frame(THIRD, frames.arp_frame(
+            THIRD, ADDRESS, OTHER, frames.ARP_REQUEST), frames.ETHERTYPE_ARP))
+        made.pump()
+        self.assertEqual(self.net.on, {})
+        conflict, = self.events('address-conflict')
+        self.assertIn(f'{THIRD} sends from {ADDRESS}', conflict.text)
 
     def test_a_broken_frame_is_passed_over(self) -> None:
         made = self.answerer(host_entry())

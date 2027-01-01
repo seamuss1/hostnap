@@ -7,6 +7,7 @@ import ipaddress
 import json
 import unittest
 from collections.abc import Iterator, Sequence
+from pathlib import Path
 from unittest import mock
 
 from hostnap import system
@@ -169,6 +170,18 @@ class TheSelftest(unittest.TestCase):
         self.assertEqual(self.problems(**{f'{CONF}/end1/arp_ignore': '0'}), [])
         # A strict "all" is overruled by the claim interface's own 2.
         self.assertEqual(self.problems(**{f'{CONF}/all/rp_filter': '1'}), [])
+
+    def test_the_settings_in_the_example_are_those_that_are_asked_for(self) -> None:
+        text = (Path(__file__).parent.parent / 'packaging/60-hostnap-answer.conf').read_text('utf-8')
+        # A kernel as it comes, with a strict rp_filter as some distributions set it.
+        given = {path: '0' if path.startswith(CONF) else value for path, value in up_files().items()}
+        given[f'{CONF}/all/rp_filter'] = '1'
+        for line in text.splitlines():
+            if line and not line.startswith('#'):
+                name, _, value = line.partition('=')
+                name = name.strip().replace('.answer0.', '.end0.').replace('.eth0.', '.end1.')
+                given['/proc/sys/' + name.replace('.', '/')] = value.strip()
+        self.assertEqual(self.problems(**given), [])
 
     def test_a_management_interface_that_answers_for_other_addresses_is_refused(self) -> None:
         found = self.problems(**{f'{CONF}/all/arp_ignore': '0', f'{CONF}/end1/arp_ignore': '0'})

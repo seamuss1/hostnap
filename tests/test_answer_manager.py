@@ -503,6 +503,14 @@ class AConflict(unittest.TestCase):
         self.assertEqual(self.net.on, {})
         self.assertEqual(self.listeners.unbound, [ADDRESS])
 
+    def test_a_probe_for_a_held_address_gets_no_answer_then_or_later(self) -> None:
+        take_it(self.manager, self.clock, self.target)
+        self.manager.on_arp(probe(THIRD))
+        for _ in range(30):
+            self.manager.tick(say(self.target))
+            self.clock.advance(1.0)
+        self.assertEqual(self.net.kinds(), ['probe'] * PROBE_NUM + ['announce'])
+
     def test_a_conflict_backs_off_a_minute(self) -> None:
         take_it(self.manager, self.clock, self.target)
         self.manager.on_arp(announce())
@@ -566,6 +574,23 @@ class AConflict(unittest.TestCase):
         self.assertEqual(self.net.on, {})
         self.assertEqual(self.net.kinds(), ['probe'])
 
+    def test_a_probe_while_probing_is_a_conflict_too(self) -> None:
+        """Two machines want the address at the same moment. The other one may be its owner."""
+        self.manager.tick(say(self.target))
+        self.assertEqual([note.cause for note in self.manager.on_arp(probe(THIRD))], ['address-conflict'])
+        for _ in range(10):
+            self.clock.advance(1.0)
+            self.manager.tick(say(self.target))
+        self.assertEqual((self.net.adds, self.net.kinds()), ([], ['probe']))
+
+    def test_our_own_announce_is_no_conflict(self) -> None:
+        """The capture also hears what this machine sends."""
+        take_it(self.manager, self.clock, self.target)
+        for card in (CLAIM, MANAGEMENT):
+            for own in (announce(card), probe(card), gratuitous(card)):
+                self.assertEqual(self.manager.on_arp(own), [])
+        self.assertEqual(self.net.on, {ADDRESS: 27})
+
     def test_frames_from_our_own_cards_are_ignored(self) -> None:
         take_it(self.manager, self.clock, self.target)
         self.assertEqual(self.manager.on_arp(who_has(sender_mac=CLAIM)), [])
@@ -608,6 +633,14 @@ class AnsweringWhoHas(unittest.TestCase):
         arp = frames.parse_arp(ethernet.payload)             # the whole LAN the address is taken
         assert arp is not None
         self.assertEqual((arp.sender_mac, arp.sender_ip, arp.target_ip), (CLAIM, ADDRESS, ASKER))
+
+    def test_a_who_has_is_not_answered_before_the_address_is_held(self) -> None:
+        for wait_s in (0.0, 1.0, 1.0, 1.9):                  # the three probes, and the wait after them
+            self.clock.advance(wait_s)
+            self.manager.tick(say(self.target))
+            self.manager.on_arp(who_has())
+            self.manager.tick(say(self.target))
+        self.assertEqual(self.net.kinds(), ['probe'] * PROBE_NUM)
 
     def test_a_reply_is_not_sent_twice_for_one_who_has(self) -> None:
         take_it(self.manager, self.clock, self.target)
@@ -724,6 +757,23 @@ class TheStartGate(unittest.TestCase):
         self.manager.tick({})                                # the evidence turns away and back
         self.manager.tick(say(self.target))
         self.assertEqual(self.net.kinds(), ['probe', 'probe'])
+
+    def test_proof_from_before_the_failure_never_lifts_the_hold_however_long_it_goes_on(self) -> None:
+        self.manager.tick(say(self.target, ok=False))
+        self.clock.advance(1.0)
+        self.manager.hold_start(VMID)
+        self.manager.tick(say(self.target))                  # the guest still looks stopped
+        self.clock.advance(1.0)
+        self.manager.finish_start(VMID, confirmed_failed=True)
+        for _ in range(30):
+            self.manager.tick(say(self.target))
+            self.clock.advance(1.0)
+        self.assertEqual(self.net.sent, [])
+        self.manager.tick(say(self.target, ok=False))        # locked, say: new evidence, but not for it
+        self.clock.advance(1.0)
+        self.assertEqual(self.net.sent, [])
+        take_it(self.manager, self.clock, self.target)
+        self.assertEqual(self.net.on, {ADDRESS: 8})
 
     def test_release_for_start_hands_the_address_back_first(self) -> None:
         take_it(self.manager, self.clock, self.target)

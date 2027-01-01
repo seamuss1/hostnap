@@ -9,6 +9,7 @@ configuration or a script needs a change, and the entry says what to do.
 - Several claims can share one guest, each with some of its cards. Before, a claim for a guest had to
   name all of its cards. The guest starts once and is asked to shut down after the last claim.
 - The controller does not answer for a stopped guest whose network card it heard in the last 30 seconds.
+- The text of an event or fault that is cut at 500 characters ends in "...".
 
 ## 0.1.0 - 2026-12-30
 

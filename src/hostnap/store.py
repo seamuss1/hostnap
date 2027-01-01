@@ -492,7 +492,7 @@ class Tx:
         """Record what happened, together with the state change of this transaction. Returns
         its sequence number. ``text`` is one sentence for a person. Never pass a secret."""
         self.execute('INSERT INTO events (at, cause, text, detail) VALUES (?, ?, ?, ?)',
-                     self.now, cause, text[:TEXT_LIMIT], encode(dict(detail or {})))
+                     self.now, cause, _capped(text), encode(dict(detail or {})))
         self._newest = int(self.query('SELECT last_insert_rowid()')[0][0])
         if self._newest % PRUNE_EVERY == 0:
             self.prune()
@@ -540,7 +540,7 @@ class Tx:
                ON CONFLICT (key) DO UPDATE SET reason = ?2, last_seen = ?3, detail = ?4,
                    first_seen = CASE WHEN tolerated_at IS NULL AND last_seen < ?5
                                      THEN ?3 ELSE first_seen END""",
-            key, reason[:TEXT_LIMIT], self.now, encode(dict(detail or {})), self.now - FAULT_GAP_S)
+            key, _capped(reason), self.now, encode(dict(detail or {})), self.now - FAULT_GAP_S)
         return self._fault(self.query('SELECT rowid AS number, * FROM faults WHERE key = ?', key)[0])
 
     def fault_tolerated(self, key: str) -> None:
@@ -1070,6 +1070,11 @@ class Store:
             self._db, self.problem = memory, problem
             raise
         memory.close()
+
+
+def _capped(text: str) -> str:
+    """One sentence for a person. A longer one ends in dots, so that nobody takes it for whole."""
+    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 3] + '...'
 
 
 def _open(path: str) -> sqlite3.Connection:

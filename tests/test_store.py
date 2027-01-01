@@ -111,6 +111,20 @@ class StoreCase(unittest.TestCase):
         db.close()
 
 
+class LongTexts(StoreCase):
+    def test_a_text_is_capped_and_says_so(self) -> None:
+        """A program of the owner may say anything, for any length."""
+        store = self.open()
+        with store.tx() as tx:
+            for text in ('x' * 500, 'y' * 501, 'z' * 100_000):
+                tx.event('awake', text)
+                tx.fault_seen(text[0], text)
+            texts = [event.text for event in reversed(tx.latest_events(3))]
+            self.assertEqual(texts, ['x' * 500, 'y' * 497 + '...', 'z' * 497 + '...'])
+            reasons = [row['reason'] for row in tx.query('SELECT reason FROM faults ORDER BY key')]
+            self.assertEqual(reasons, texts)
+
+
 class Transactions(StoreCase):
     def test_a_new_store_observes_and_knows_nothing(self) -> None:
         store = self.open()

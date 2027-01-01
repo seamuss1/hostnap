@@ -1,7 +1,10 @@
 """Reading requests without two meanings, and telling a wish from noise."""
 from __future__ import annotations
 
+import random
 import unittest
+from collections.abc import Callable
+from functools import partial
 from ipaddress import ip_network
 
 from hostnap.fronts.classify import Verdict, first_message, is_work, judge, magic_mac
@@ -273,6 +276,51 @@ class MagicPackets(unittest.TestCase):
         for packet in (b'', whole[:-6], whole + b'x', whole[:-1] + b'x',
                        b'\xff' * 5 + b'\xfe' + self.MAC * 16):
             self.assertIsNone(magic_mac(packet))
+
+
+class AnyBytes(unittest.TestCase):
+    """What comes from the network may be anything. Nothing but the two refusals may come out."""
+
+    RDP = bytes.fromhex('030000130ee000000000000100080003000000')
+    HELLO = b'\x16\x03\x01\x00\x06\x01\x00\x00\x02\x03\x03'
+    WHOLE = (
+        b'GET /a?b=c HTTP/1.1\r\nHost: a\r\nOrigin: http://[::1]:80\r\nAccept: text/html\r\n\r\n',
+        b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nSec-Fetch-Site: none\r\n\r\n',
+        b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: x\r\n\r\nhello',
+        b'5;x=1\r\nhello\r\n0\r\nA: b\r\n\r\n', RDP, HELLO, b'\xff' * 6 + b'\x00\x00\x5e\x00\x53\x43' * 16)
+
+    @staticmethod
+    def request(data: bytes) -> None:
+        found = parse_request(data)
+        judge(found)
+        is_work(found)
+        request_for_service(found, '192.0.2.7', HeaderRules())
+
+    def test_they_are_read_or_refused(self) -> None:
+        readers: dict[str, Callable[[bytes], object]] = {
+            'a request': self.request,
+            'an answer': lambda data: AnswerHead(may_switch=False).feed(data),
+            'a body in chunks': lambda data: Body(None).feed(data),
+            'a body with a length': lambda data: Body(9).feed(data),
+            'a magic packet': magic_mac,
+            **{f'a first message ({rule})': partial(first_message, rule)
+               for rule in ('connect', 'first_bytes', 'rdp', 'tls')},
+        }
+        self.assertTrue(first_message('rdp', self.RDP))
+        self.assertTrue(first_message('tls', self.HELLO))
+        chance = random.Random(207)
+        for _ in range(3000):
+            data = bytearray(chance.choice(self.WHOLE))
+            for _ in range(chance.randint(0, 8)):
+                data[chance.randrange(len(data))] = chance.randrange(256)
+            for one in (bytes(data), bytes(data[:chance.randint(0, len(data))])):
+                for name, read in readers.items():
+                    try:
+                        read(one)
+                    except (BadRequest, BadAnswer):
+                        pass
+                    except Exception as error:
+                        self.fail(f'{name} raised {error!r} for {one!r}')
 
 
 if __name__ == '__main__':

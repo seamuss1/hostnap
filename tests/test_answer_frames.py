@@ -2,6 +2,7 @@
 the wire must be the bytes that come back, and a broken frame must be nothing, never a guess."""
 from __future__ import annotations
 
+import random
 import struct
 import unittest
 
@@ -47,6 +48,24 @@ class TheFiveKinds(unittest.TestCase):
 
 
 class BrokenBytes(unittest.TestCase):
+    def test_no_bytes_from_the_wire_raise_anything(self) -> None:
+        """One frame that raised would end the capture, and with it every claim."""
+        chance = random.Random(207)
+        header = struct.pack('!BBHHHBBH4s4s', 0x46, 0, 28, 1, 0, 64, 6, 0, bytes(4), bytes(4)) + b'\0' * 4
+        whole = [frames.probe_frame(CLAIM, ADDRESS), frames.reply_frame(CLAIM, ADDRESS, OWNER, ASKER_IP),
+                 header + b'tail', frames.ethernet(OWNER, CLAIM, frames.ETHERTYPE_IPV4, header)]
+        for _ in range(3000):
+            data = bytearray(chance.choice(whole))
+            for _ in range(chance.randint(0, 8)):
+                data[chance.randrange(len(data))] = chance.randrange(256)
+            cut = bytes(data[:chance.randint(0, len(data))])
+            for parse in (frames.parse_ethernet, frames.parse_arp, frames.parse_ipv4):
+                for one in (bytes(data), cut):
+                    try:
+                        parse(one)
+                    except Exception as error:
+                        self.fail(f'{parse.__name__} raised {error!r} for {one.hex()}')
+
     def test_a_short_arp_is_no_arp(self) -> None:
         self.assertIsNone(frames.parse_arp(frames.arp_frame(CLAIM, '0.0.0.0', ADDRESS, 1)[:27]))
 

@@ -332,6 +332,19 @@ class Events(StoreCase):
                 pass
             self.assertEqual(len(tx.events_after(0, 1000)), 100)
 
+    def test_an_event_is_kept_for_ninety_days_and_no_longer(self) -> None:
+        store = self.open()
+        with store.tx() as tx:
+            tx.prune()
+            first = tx.event('awake', 'first')
+        for days, kept in ((89, True), (2, False)):
+            self.clock.advance(days * DAY_S)
+            with store.tx() as tx:
+                later = tx.event('awake', 'later')
+                tx.prune()
+                seqs = [event.seq for event in tx.events_after(0)]
+            self.assertEqual((first in seqs, later in seqs), (kept, True))
+
     def test_samples_are_kept_for_ninety_days(self) -> None:
         store = self.open()
         with store.tx() as tx:

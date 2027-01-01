@@ -1401,6 +1401,22 @@ allow = ["192.0.2.0/24"]
         lab.until(Phase.AWAKE, 3 * MINUTE)
         self.assertEqual(lab.events('wake-failed'), [])
 
+    def test_a_host_that_came_up_while_hostnap_was_away_is_not_switched_on_again(self) -> None:
+        """The wake was under way when hostnap ended. What it finds then is the end of that wake."""
+        def switched_on() -> int:
+            return sum(one.argv[-3:] == ('chassis', 'power', 'on') for one in lab.simulation.runner.started)
+
+        lab = self.asleep()
+        asked = lab.demand()
+        self.assertTrue(lab.run(MINUTE, lambda: switched_on() == 1))
+        lab.restart()
+        lab.world.controller_runs = False
+        lab.world.advance(5 * MINUTE)
+        lab.until(Phase.AWAKE, 5 * MINUTE)
+        self.assertEqual(lab.tx(lambda tx: holds.find_demand(tx, asked.demand.id)).state, 'met')
+        self.assertEqual((switched_on(), len(lab.events('wake-started'))), (1, 1))
+        self.assertEqual(lab.events('wake-failed'), [])
+
     def test_a_person_who_asks_again_does_not_wait_for_the_next_attempt(self) -> None:
         lab = self.asleep()
         lab.world.bmc.reachable = False

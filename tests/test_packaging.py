@@ -18,12 +18,14 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 from hostnap import __version__, cli, client, daemon
 from hostnap.config import ControllerConfig
 from hostnap.store import MIGRATIONS, Store
 from hostnap.system import ProcessRunner, SystemClock
 from hostnap.wiring import DATABASE
+from tests import test_answer_netns
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGING = ROOT / 'packaging'
@@ -125,6 +127,14 @@ class ServiceUnit(unittest.TestCase):
         self.assertEqual(set(self.one('Service.AmbientCapabilities').split()), rights)
         self.assertEqual(set(self.one('Service.CapabilityBoundingSet').split()), rights)
         self.assertEqual(self.one('Service.NoNewPrivileges'), 'yes')
+
+    def test_it_sees_and_changes_little_of_the_machine(self) -> None:
+        for key in ('PrivateTmp', 'PrivateDevices', 'ProtectKernelTunables', 'ProtectKernelModules',
+                    'ProtectControlGroups', 'RestrictSUIDSGID', 'RestrictNamespaces', 'LockPersonality'):
+            self.assertEqual(self.one(f'Service.{key}'), 'yes', key)
+        self.assertEqual(self.one('Service.ProtectHome'), 'read-only')
+        self.assertIn('AF_NETLINK', self.one('Service.RestrictAddressFamilies').split())   # for "ip"
+        self.assertLessEqual(float(self.one('Service.WatchdogSec')), 120)
 
     def test_the_answerer_socket_is_not_cut_off(self) -> None:
         """The answerer sends its frames through one AF_PACKET socket on the claim interface."""
@@ -274,6 +284,18 @@ class Placeholders(unittest.TestCase):
 
 
 class Workflows(unittest.TestCase):
+    def test_the_job_for_the_real_kernel_cannot_pass_by_skipping(self) -> None:
+        self.assertIn('--env HOSTNAP_NETNS=1', text_of(ROOT / '.github/workflows/ci.yml'))
+        with mock.patch.object(test_answer_netns, 'can_make_namespaces', return_value=False):
+            for wanted, ends in (('1', RuntimeError), ('', unittest.SkipTest)):
+                with mock.patch.dict(os.environ, HOSTNAP_NETNS=wanted):
+                    try:
+                        test_answer_netns.TheRealKernel.setUpClass()
+                    except (RuntimeError, unittest.SkipTest) as error:      # a skip would skip this test
+                        self.assertIs(type(error), ends)
+                    else:
+                        self.fail('nothing was missing')
+
     def test_every_action_is_pinned_to_a_commit(self) -> None:
         """A tag can be moved to other code by whoever takes over the action."""
         self.assertTrue(WORKFLOWS)

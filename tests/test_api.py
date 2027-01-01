@@ -1277,6 +1277,19 @@ class SizesTest(ServerCase):
             time.sleep(0.005)
         self.assertEqual(self.ask('GET', '/v1/status').status, 200)
 
+    def test_bodies_that_never_come_hold_up_nobody_else(self) -> None:
+        stalled = [self.tcp(), self.tcp()]
+        began = time.monotonic()
+        for sock, token in zip(stalled, (b'token-wake', b'x' * 32), strict=True):
+            sock.sendall(b'POST /v1/wake HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ' + token
+                         + b'\r\nContent-Length: 50\r\n\r\n{')
+        self.until(lambda: self.network.room.connections._taken.total() == 2)
+        self.assertEqual(self.ask('GET', '/v1/status').status, 200)
+        self.assertLess(time.monotonic() - began, self.limits.request_s)     # while both still stall
+        for sock in stalled:
+            self.assertEqual(hear(sock).status, 408)
+        self.assertLess(time.monotonic() - began, 2)
+
     def test_connections_that_find_no_place_are_counted(self) -> None:
         for _ in range(4):
             self.tcp()

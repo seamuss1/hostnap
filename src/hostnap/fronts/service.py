@@ -70,9 +70,13 @@ class Desk:
     """Asks for the host, and for the guest if the front names one, in one transaction."""
 
     def __init__(self, name: str, guest: int | None, store: Store, clock: Clock, limits: Limits,
-                 wake_limits: WakeLimits, nudge: Callable[[], None]) -> None:
+                 wake_limits: WakeLimits, nudge: Callable[[], None], *, deliberate: bool = False) -> None:
+        """``deliberate``: the owner says that only people use this front. Its requests are then
+        explicit, so no limit on automatic wakes holds them back. They stay a program's in every
+        other way: a burst is one request, and a guest that failed is not started again at once."""
         self.source = f'front:{name}'
         self.guest = guest
+        self._deliberate = deliberate
         self._store = store
         self._clock = clock
         self._limits = limits
@@ -97,8 +101,8 @@ class Desk:
             self._refusal = None
             try:
                 with self._store.tx() as tx:
-                    state = holds.demand(tx, self.source, reason, explicit=person, person=person,
-                                         limits=self._wake_limits)
+                    state = holds.demand(tx, self.source, reason, explicit=person or self._deliberate,
+                                         person=person, limits=self._wake_limits)
                     self._want_guest(tx, state, person=person)
             except Refused as refusal:
                 self._asked_at, self._refusal = now, refusal

@@ -1,7 +1,8 @@
 """The Wake-on-LAN front: hears magic packets for machines that cannot hear them.
 
 A guest that is off has no network card, so a packet for it goes nowhere. The controller listens
-in its place. Magic packets are not authenticated, so they never count as a person's request.
+in its place. Magic packets are not authenticated, so they count as a program's request, unless the
+owner sets ``deliberate`` for the front.
 """
 from __future__ import annotations
 

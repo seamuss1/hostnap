@@ -18,6 +18,10 @@ configuration or a script needs a change, and the entry says what to do.
 - The status has `refused_connections` and the metrics have `hostnap_api_refused_connections`: connections
   to the API that were turned away because too many were open.
 - The text of an event or fault that is cut at 500 characters ends in "...".
+- `deliberate = true` for a wake front says that only people use it. The cooldown, the quiet time and the
+  daily limit of `[host.wake]` then do not hold its clients back. The default is `false`.
+- A page on [game streaming](docs/game-streaming.md) with Moonlight and Sunshine, and the client script
+  `examples/wake-and-wait.py`, which sends a magic packet until the service answers.
 
 ## 0.1.0 - 2026-12-30
 

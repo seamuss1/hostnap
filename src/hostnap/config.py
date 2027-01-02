@@ -986,6 +986,9 @@ class FrontConfig:
     claim_s: float | None = _setting(
         _duration(MINUTE, DAY), 'how long a claim lasts when the guest needs a card that is busy; '
         'left out, a busy card keeps the guest waiting', unit='duration', default=None)
+    deliberate: bool = _setting(
+        _yes_no, 'what its clients ask counts as asked by a person: the cooldown, the quiet time and the '
+        'daily limit of [host.wake] do not hold it back', default=False)
 
 
 @dataclass(frozen=True, kw_only=True)

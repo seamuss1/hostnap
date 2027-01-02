@@ -113,6 +113,38 @@ class MagicPackets(FrontCase):
                          f'127.0.0.1 (for {GUEST_MAC}): {REASONS["refused"]}')
         self.assertEqual(self.demands(), ['a schedule is due'])
 
+    def held_back(self) -> None:
+        """An automatic wake a moment ago, and the host asleep again with nobody having used it: the
+        cooldown and the quiet time both say no to the next automatic wake."""
+        with self.store.tx() as tx:
+            state = holds.demand(tx, 'schedule', 'a schedule is due', explicit=False)
+            holds.withdraw(tx, state.demand.id)
+
+    def test_a_deliberate_front_is_not_held_back(self) -> None:
+        """The wake button of a game client: a person pressed it, and waits in front of a screen."""
+        self.front(self.wol(guest=4002, deliberate=True))
+        self.held_back()
+        self.send(packet(GUEST_MAC))
+        until(self.waiting)
+        self.assertEqual(self.ignored('refused'), 0)
+        with self.store.read() as tx:
+            row = tx.query_one('SELECT automatic FROM demands WHERE source = ?', 'front:magic')
+        self.assertFalse(row['automatic'])      # it does not use up the daily limit either
+
+    def test_a_deliberate_front_still_takes_a_burst_as_one_wake(self) -> None:
+        self.front(self.wol(guest=4002, deliberate=True))
+        self.send(packet(GUEST_MAC), times=16)
+        until(self.waiting)
+        self.send(b'end')
+        until(lambda: self.ignored('malformed'))
+        self.assertEqual(self.nudges, 1)
+
+    def test_a_deliberate_front_still_keeps_strangers_out(self) -> None:
+        self.front(self.wol(deliberate=True, allow=(ip_network('192.0.2.0/24'),)))
+        self.send(packet(GUEST_MAC))
+        until(lambda: self.ignored('source'))
+        self.assertEqual(self.demands(), [])
+
     def test_a_wol_front_claims_a_card_for_its_guest(self) -> None:
         self.front(self.wol(guest=4002, claim_s=600.0))
         self.send(packet(GUEST_MAC))

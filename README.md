@@ -164,7 +164,7 @@ has guests under high availability. The [questions and answers](docs/faq.md) say
 | --- | --- |
 | Begin | [Install](docs/install.md), [The first week](docs/first-week.md), [Power and waking](docs/power.md) |
 | Understand | [What can go wrong, and security](docs/safety.md), [Troubleshooting](docs/troubleshooting.md), [Questions and answers](docs/faq.md) |
-| Do more | [Backups](docs/backups.md), [Wake fronts](docs/wake-fronts.md), [Sharing graphics cards](docs/gpu-claims.md), [Monitoring and alerts](docs/monitoring.md) |
+| Do more | [Backups](docs/backups.md), [Wake fronts](docs/wake-fronts.md), [Game streaming](docs/game-streaming.md), [Sharing graphics cards](docs/gpu-claims.md), [Monitoring and alerts](docs/monitoring.md) |
 | Look up | [Every setting](docs/configuration.md), [HTTP interface](docs/api.md), `hostnap --help`, `man hostnap` |
 | Take part | [Contributing](CONTRIBUTING.md), [Proven hardware](docs/hardware.md), [How it is built](docs/DESIGN.md), [Security](SECURITY.md) |
 | Leave | [Uninstall](docs/uninstall.md) |

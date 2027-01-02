@@ -193,7 +193,8 @@ allow = ["192.0.2.0/24"]
 
 `macs` are the hardware addresses that the program sends to, such as that of the network card of the
 guest. Nobody can prove who sent a magic packet, so it counts as automatic, see
-[Not too often](#not-too-often).
+[Not too often](#not-too-often). When only people send them, as with the wake button of a game
+client, say so with `deliberate = true`. [Game streaming](game-streaming.md) shows the whole setup.
 
 The front listens on UDP port 9. A program that sends to other ports needs them in `ports`. Moonlight
 sends to 9, 47009, 47998, 47999, 48000, 48002 and 48010:
@@ -380,6 +381,24 @@ the button on the page, schedules and backups always work.
 After the host went to sleep because nobody used it, a program that still polls a front can wake it
 again at once. `quiet` in `[host.wake]`, such as `quiet = "10m"`, holds back all automatic wakes for that
 long after such a sleep. It is off unless you set it. People are not held back.
+
+A front whose clients are people, and never a program that polls, can be taken out of all three
+limits:
+
+```toml
+[[front]]
+kind = "wol"
+name = "desktop-magic-packet"
+macs = ["00:00:5E:00:53:43"]
+guest = 4002
+deliberate = true
+allow = ["192.0.2.0/24"]
+```
+
+With `deliberate = true` the cooldown, the quiet time and the daily limit do not hold the front's
+clients back, and their wakes are not counted as automatic. `allow` still decides who is heard at
+all, so keep it narrow. A failure of the host still has to be looked at before a front wakes it
+again: only `hostnap wake` tries a host that did not come up.
 
 To see who wakes your host: `hostnap events --cause wake-started --limit 50`.
 

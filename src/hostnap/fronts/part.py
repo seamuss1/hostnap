@@ -88,7 +88,7 @@ class Fronts:
         wake = self._host.wake
         desk = Desk(front.name, front.guest, self._store, self._clock, self._limits,
                     WakeLimits(wake.linger_s, wake.cooldown_s, wake.automatic_per_day, wake.quiet_s),
-                    self._nudge)
+                    self._nudge, deliberate=front.deliberate)
         shared = (self._store, self._clock, self._limits)
         if isinstance(front, WolFront):
             power = self._host.power

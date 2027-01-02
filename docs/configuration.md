@@ -393,6 +393,7 @@ An address of the controller that wakes the host when somebody uses it. Guide: [
 | `allow` | who may use it; nobody else is answered | **needed** |  |
 | `guest` | a guest to start as well | not set | number of a guest |
 | `claim` | how long a claim lasts when the guest needs a card that is busy; left out, a busy card keeps the guest waiting | not set | 1m to 1d |
+| `deliberate` | what its clients ask counts as asked by a person: the cooldown, the quiet time and the daily limit of [host.wake] do not hold it back | `false` | `true`, `false` |
 
 ### `[[front]]` with `kind = "tcp"`
 
